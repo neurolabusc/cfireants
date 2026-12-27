@@ -15,6 +15,7 @@
  *   - single planes (nz = 1)
  *   - option to write the affine and the displacement field
  *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #define CFIREANTS_VERSION "0.1.20260909"
@@ -27,6 +28,7 @@
 #include "cfireants/registration.h"
 #include "cfireants/losses.h"
 #include "cfireants/utils.h"
+#include "cfireants/mask.h"
 #include "cfireants/interpolator.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,6 +90,8 @@ typedef struct {
     int initial_moving_transform;  /* 0=none, 1=moments */
     int try_identity;              /* 1=also try identity+COM in moments */
     int orientation;               /* moments candidates: 0=rot, 1=antirot, 2=both */
+    const char *fixed_mask;        /* optional: voxels with data, on the grid of the image */
+    const char *moving_mask;
     int normalize_borders;         /* 1 = no loss at the borders when smoothing a warp */
     const char *init_affine_path;  /* optional: initial 4x4 physical affine from file */
     int verbose;  /* 0=silent (errors only), 1=summary, 2=debug (per-iter) */
@@ -280,6 +284,12 @@ static void print_usage(const char *prog) {
         "  --no-moments                Skip moments initialization\n"
         "  --init-affine <file>        Load 4x4 physical affine from text file (skips linear stages)\n"
         "\n"
+        "Missing tissue:\n"
+        "  --fixed-mask <file>         Voxels of the fixed image that hold data (above 0.5)\n"
+        "  --moving-mask <file>        Voxels of the moving image that hold data (above 0.5)\n"
+        "                              Each mask is on the grid of its image; either can be left\n"
+        "                              out. CPU backend and CC metric only\n"
+        "\n"
         "Thin stacks:\n"
         "  --normalize-borders         Smooth the warp without loss at the borders of the image.\n"
         "                              Use it for stacks of a few planes, where every plane is\n"
@@ -386,6 +396,16 @@ static void set_preset(cli_config_t *cfg, const char *preset) {
     }
 }
 
+static const char *stage_name(stage_type_t t) {
+    switch (t) {
+        case STAGE_RIGID: return "Rigid";
+        case STAGE_AFFINE: return "Affine";
+        case STAGE_SYN: return "SyN";
+        case STAGE_GREEDY: return "Greedy";
+    }
+    return "?";
+}
+
 /* Options that the chosen stages or backend cannot honor: say so and stop */
 static int check_options(const cli_config_t *cfg) {
     int n_deformable = 0;
@@ -408,6 +428,19 @@ static int check_options(const cli_config_t *cfg) {
                     "which applies only the affine\n");
             return -1;
         }
+    }
+    if (cfg->fixed_mask || cfg->moving_mask) {
+        if (cfg->backend != BACKEND_CPU) {
+            fprintf(stderr, "--fixed-mask and --moving-mask are only supported with --backend cpu\n");
+            return -1;
+        }
+        for (int i = 0; i < cfg->n_stages; i++)
+            if (cfg->stages[i].type <= STAGE_AFFINE && cfg->stages[i].metric_type == LOSS_MI) {
+                fprintf(stderr, "The MI metric of the %s stage has no masks. Use CC with "
+                        "--fixed-mask and --moving-mask, e.g. --transform '%s' --metric 'CC[5]'\n",
+                        stage_name(cfg->stages[i].type), stage_name(cfg->stages[i].type));
+                return -1;
+            }
     }
     if (cfg->normalize_borders) {
         if (!n_deformable) {
@@ -495,6 +528,10 @@ static int parse_args(int argc, char **argv, cli_config_t *cfg) {
             cfg->initial_moving_transform = 1;
         } else if (strcmp(arg, "--no-moments") == 0) {
             cfg->initial_moving_transform = 0;
+        } else if (strcmp(arg, "--fixed-mask") == 0) {
+            NEED_ARG(); cfg->fixed_mask = argv[++i];
+        } else if (strcmp(arg, "--moving-mask") == 0) {
+            NEED_ARG(); cfg->moving_mask = argv[++i];
         } else if (strcmp(arg, "--normalize-borders") == 0) {
             cfg->normalize_borders = 1;
         } else if (strcmp(arg, "--init-affine") == 0) {
@@ -561,16 +598,6 @@ static int parse_args(int argc, char **argv, cli_config_t *cfg) {
     return check_options(cfg);
 }
 
-static const char *stage_name(stage_type_t t) {
-    switch (t) {
-        case STAGE_RIGID: return "Rigid";
-        case STAGE_AFFINE: return "Affine";
-        case STAGE_SYN: return "SyN";
-        case STAGE_GREEDY: return "Greedy";
-    }
-    return "?";
-}
-
 /* A result with NaN or infinity in it is a failure, not an image to save */
 static int check_finite(const char *stage, const float *v, size_t n) {
     if (!v || cpu_all_finite(v, n)) return 0;
@@ -584,7 +611,7 @@ int main(int argc, char **argv) {
     if (parse_args(argc, argv, &cfg) != 0) return 1;
     fprintf(stderr, "Citation: %s\n", CFIREANTS_CITATION);
     cfireants_verbose = cfg.verbose;
-    image_t fixed = {0}, moving = {0};
+    image_t fixed = {0}, moving = {0}, fixed_mask = {0}, moving_mask = {0};
     tensor_t final_moved = {0};
     tensor_t final_disp = {0};        /* warp behind final_moved (--output-warp only) */
     float final_affine[4][4] = {{0}}; /* affine behind the output image */
@@ -633,6 +660,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (cfg.fixed_mask && mask_load(&fixed_mask, cfg.fixed_mask, &fixed, "--fixed-mask") != 0)
+        goto cleanup;
+    if (cfg.moving_mask && mask_load(&moving_mask, cfg.moving_mask, &moving, "--moving-mask") != 0)
+        goto cleanup;
+
     int fD = fixed.data.shape[2], fH = fixed.data.shape[3], fW = fixed.data.shape[4];
     if (cfireants_verbose >= 1) {
         fprintf(stderr, "Fixed:  %s [%d x %d x %d]\n", cfg.fixed_path, fD, fH, fW);
@@ -665,7 +697,15 @@ int main(int argc, char **argv) {
         moments_opts_t mopts = moments_opts_default();
         mopts.try_identity = cfg.try_identity;
         mopts.orientation = cfg.orientation;
-        if (moments_register(&fixed, &moving, mopts, &mom) != 0) goto cleanup;
+        /* Moments weigh the voxels by their value: what is masked counts as 0 */
+        image_t f = fixed, mv = moving;
+        int rc = 0;
+        if (cfg.fixed_mask) rc |= mask_apply(&fixed, &fixed_mask, &f);
+        if (cfg.moving_mask) rc |= mask_apply(&moving, &moving_mask, &mv);
+        if (rc == 0) rc = moments_register(&f, &mv, mopts, &mom);
+        if (cfg.fixed_mask) tensor_free(&f.data);
+        if (cfg.moving_mask) tensor_free(&mv.data);
+        if (rc != 0) goto cleanup;
         if (cfireants_verbose >= 1)
             fprintf(stderr, "Moments: %.1fs (NCC %.4f)\n", get_time() - t0, mom.ncc_loss);
     }
@@ -727,6 +767,8 @@ int main(int argc, char **argv) {
                 .tolerance = s->tolerance,
                 .max_tolerance_iters = s->tolerance_window,
                 .downsample_mode = cfg.downsample_mode,
+                .fixed_mask = cfg.fixed_mask ? &fixed_mask : NULL,
+                .moving_mask = cfg.moving_mask ? &moving_mask : NULL,
             };
             rigid_result_t result;
             int rc;
@@ -775,6 +817,8 @@ int main(int argc, char **argv) {
                 .tolerance = s->tolerance,
                 .max_tolerance_iters = s->tolerance_window,
                 .downsample_mode = cfg.downsample_mode,
+                .fixed_mask = cfg.fixed_mask ? &fixed_mask : NULL,
+                .moving_mask = cfg.moving_mask ? &moving_mask : NULL,
             };
             affine_result_t result;
             int rc;
@@ -825,6 +869,8 @@ int main(int argc, char **argv) {
                 .tolerance = s->tolerance,
                 .max_tolerance_iters = s->tolerance_window,
                 .downsample_mode = cfg.downsample_mode,
+                .fixed_mask = cfg.fixed_mask ? &fixed_mask : NULL,
+                .moving_mask = cfg.moving_mask ? &moving_mask : NULL,
                 .normalize_borders = cfg.normalize_borders,
             };
             syn_result_t result;
@@ -875,6 +921,8 @@ int main(int argc, char **argv) {
                 .tolerance = s->tolerance,
                 .max_tolerance_iters = s->tolerance_window,
                 .downsample_mode = cfg.downsample_mode,
+                .fixed_mask = cfg.fixed_mask ? &fixed_mask : NULL,
+                .moving_mask = cfg.moving_mask ? &moving_mask : NULL,
                 .normalize_borders = cfg.normalize_borders,
             };
             greedy_result_t result;
@@ -1009,6 +1057,8 @@ cleanup:
     tensor_free(&final_moved);
     image_free(&fixed);
     image_free(&moving);
+    image_free(&fixed_mask);
+    image_free(&moving_mask);
     cfireants_cleanup();
     /* Every goto cleanup above is a failure with no output written. Returning 0
      * there reported success for a run that produced nothing. */

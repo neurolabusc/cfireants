@@ -9,11 +9,13 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
+ *   - masks for missing tissue
  */
 
 #include "cfireants/registration.h"
 #include "cfireants/interpolator.h"
 #include "cfireants/losses.h"
+#include "cfireants/mask.h"
 #include "cfireants/utils.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -187,6 +189,7 @@ static void build_torch_affine(const rigid_state_t *s,
 static float rigid_step(rigid_state_t *s,
                         const tensor_t *fixed_down,
                         const tensor_t *moving_blur,
+                        const mask_level_t *mask,
                         const mat44d *fixed_t2p,
                         const mat44d *moving_p2t,
                         int loss_type, int cc_kernel_size, int mi_num_bins,
@@ -207,7 +210,9 @@ static float rigid_step(rigid_state_t *s,
     /* Loss forward + gradient w.r.t. moved image */
     float loss;
     tensor_t grad_moved;
-    if (loss_type == LOSS_MI) {
+    if (mask->on) {
+        mask_cc_loss(mask, &moved, fixed_down, &grid, cc_kernel_size, &loss, &grad_moved);
+    } else if (loss_type == LOSS_MI) {
         cpu_mi_loss_3d(&moved, fixed_down, mi_num_bins, &loss, &grad_moved);
     } else {
         cpu_cc_loss_3d(&moved, fixed_down, cc_kernel_size, &loss, &grad_moved);
@@ -411,6 +416,11 @@ static int rigid_optimize(const image_t *fixed, const image_t *moving,
             mdD = mD; mdH = mH; mdW = mW;
         }
 
+        mask_level_t mask;
+        int f_size[3] = {dD, dH, dW}, m_size[3] = {mdD, mdH, mdW};
+        if (mask_level_build(fixed, moving, opts.fixed_mask, opts.moving_mask, f_size, m_size,
+                             scale > 1, &fixed_down, &moving_down, &mask) != 0) return -1;
+
         if (cfireants_verbose >= 2) fprintf(stderr, "  Scale %d: fixed[%d,%d,%d] moving[%d,%d,%d] x %d iters\n",
                 scale, dD, dH, dW, mdD, mdH, mdW, iters);
 
@@ -425,7 +435,7 @@ static int rigid_optimize(const image_t *fixed, const image_t *moving,
         int converge_count = 0;
 
         for (int i = 0; i < iters; i++) {
-            float loss = rigid_step(&state, &fixed_down, &moving_down,
+            float loss = rigid_step(&state, &fixed_down, &moving_down, &mask,
                                     &fixed->meta.torch2phy, &moving->meta.phy2torch,
                                     opts.loss_type, opts.cc_kernel_size,
                                     opts.mi_num_bins > 0 ? opts.mi_num_bins : 32,
@@ -447,10 +457,11 @@ static int rigid_optimize(const image_t *fixed, const image_t *moving,
             prev_loss = loss;
         }
 
-        if (scale > 1) {
+        if (scale > 1 || mask.on) {
             tensor_free(&fixed_down);
             tensor_free(&moving_down);
         }
+        mask_level_free(&mask);
     }
 
     /* Extract final result */
@@ -467,6 +478,9 @@ static int rigid_optimize(const image_t *fixed, const image_t *moving,
     tensor_t moved;
     apply_affine_transform(fixed, moving, result->rigid_mat, &moved);
     cpu_cc_loss_3d(&moved, &fixed->data, 9, &result->ncc_loss, NULL);
+    if (opts.fixed_mask || opts.moving_mask)
+        mask_affine_ncc(fixed, moving, opts.fixed_mask, opts.moving_mask, result->rigid_mat,
+                        &result->ncc_loss);
     tensor_free(&moved);
 
     return 0;
@@ -483,6 +497,10 @@ int rigid_register(const image_t *fixed, const image_t *moving,
         memset(result, 0, sizeof(rigid_result_t));
         return -1;
     }
+    if (mask_check(fixed, moving, opts.fixed_mask, opts.moving_mask, "rigid_register") != 0) return -1;
+    if (opts.loss_type == LOSS_MI &&
+        option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask with the MI metric (use CC)",
+                           "rigid_register") != 0) return -1;
     if (image_is_plane(fixed))
         return plane_rigid_register(rigid_optimize, fixed, moving, moments_init, opts, result);
     return rigid_optimize(fixed, moving, moments_init, opts, result);

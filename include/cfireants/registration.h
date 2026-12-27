@@ -5,6 +5,7 @@
  *   - single planes (nz = 1)
  *   - option to write the affine and the displacement field
  *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #ifndef CFIREANTS_REGISTRATION_H
@@ -98,7 +99,8 @@ typedef struct {
 #define DOWNSAMPLE_TRILINEAR 0   /* Gaussian blur + trilinear resize (every backend) */
 #define DOWNSAMPLE_FFT       1   /* FFT-based (matches Python; GPU backends only) */
 
-/* Options for rigid registration */
+/* Options for rigid registration. Zero every options struct before you fill it
+ * (`= {0}` or a designated initializer): a field that is not set has to be off. */
 typedef struct {
     int n_scales;              /* Number of scales */
     const int *scales;         /* Downsampling factors (descending) */
@@ -110,6 +112,9 @@ typedef struct {
     float tolerance;           /* Convergence tolerance */
     int max_tolerance_iters;   /* Max iters at tolerance before stopping */
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } rigid_opts_t;
 
 /* Run rigid registration.
@@ -173,6 +178,9 @@ typedef struct {
     float tolerance;
     int max_tolerance_iters;
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } affine_opts_t;
 
 int affine_register(const image_t *fixed, const image_t *moving,
@@ -236,6 +244,9 @@ typedef struct {
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
     int normalize_borders;     /* 1 = smooth the warp and its gradient without loss at
                                 * the borders, for thin stacks (CPU, WebGPU); 0 = zero pad */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } greedy_opts_t;
 
 int greedy_register(const image_t *fixed, const image_t *moving,
@@ -286,6 +297,9 @@ typedef struct {
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
     int normalize_borders;     /* 1 = smooth the warp and its gradient without loss at
                                 * the borders, for thin stacks (CPU, WebGPU); 0 = zero pad */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } syn_opts_t;
 
 int syn_register(const image_t *fixed, const image_t *moving,

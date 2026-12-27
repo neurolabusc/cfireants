@@ -10,6 +10,7 @@
  *   - apply the warp when the last shrink factor is not 1
  *   - single planes (nz = 1)
  *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #include "webgpu_context.h"
@@ -62,6 +63,7 @@ int greedy_register_webgpu(const image_t *fixed, const image_t *moving,
     wgpu_clear_fatal_error();
     if (greedy_result_init(result) != 0) return -1;
     if (image_check_planes(fixed, moving, 1, "greedy_register_webgpu") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "greedy_register_webgpu") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];

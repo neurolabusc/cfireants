@@ -121,6 +121,7 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 | `--affine` | Preset: Rigid + Affine |
 | `--syn` | Preset: Rigid + Affine + SyN (default) |
 | `--greedy` | Preset: Rigid + Affine + Greedy |
+| `--fixed-mask <file>` / `--moving-mask <file>` | Voxels that hold data, for [missing tissue](#missing-tissue) (CPU, CC only) |
 | `--normalize-borders` | Smooth the warp without loss at the borders, for [thin stacks](#thin-stacks) (CPU, WebGPU) |
 | `-v [level]` | Verbosity: 0=silent (default), 1=summary, 2=per-iteration |
 | `--version` | Print version and exit |
@@ -180,6 +181,23 @@ cfireants_reg -f stack_a.nii.gz -m stack_b.nii.gz --greedy --normalize-borders -
 On made-up stacks with a known bend of 2.5 mm the mean error of Greedy falls from 1.98 to 0.08 mm
 with 2 planes and from 0.55 to 0.06 mm with 8 (`test_synthetic`). It is off by default; SyN and
 Greedy on CPU and WebGPU have it, other combinations stop with a message.
+
+### Missing tissue
+
+Tears and gaps are stored as 0 and count as tissue, so the warp follows their edges. A mask marks
+the voxels that hold data (above 0.5), on the grid of its own image:
+
+```bash
+cfireants_reg -f slice_a.nii.gz -m slice_b.nii.gz --backend cpu \
+  --fixed-mask valid_a.nii.gz --moving-mask valid_b.nii.gz \
+  --transform Affine --metric 'CC[5]' --transform Greedy -o wslice_b.nii.gz
+```
+
+Masked voxels take no part in the pyramid, the local means and the loss, and neither does what
+lies outside the moving image. In a gap the warp is filled in by smoothing from its edges. Each
+mask can be used alone. Rigid, Affine, SyN and Greedy on the CPU backend have masks, with the CC
+metric; MI and the GPU backends stop with a message. Note that the presets use MI for the linear
+stages. A mask of another size than its image is an error. The output image is not masked.
 
 ### Skull stripping
 

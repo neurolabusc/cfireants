@@ -9,6 +9,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - refuse single planes
+ *   - masks for missing tissue
  */
 
 #include <cuda_runtime.h>
@@ -148,6 +149,7 @@ int rigid_register_gpu(const image_t *fixed, const image_t *moving,
 {
     memset(result, 0, sizeof(rigid_result_t));
     if (image_check_planes(fixed, moving, 0, "rigid_register_gpu") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "rigid_register_gpu") != 0) return -1;
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];
     int mD=moving->data.shape[2], mH=moving->data.shape[3], mW=moving->data.shape[4];
@@ -474,6 +476,7 @@ int affine_register_gpu(const image_t *fixed, const image_t *moving,
 {
     memset(result, 0, sizeof(affine_result_t));
     if (image_check_planes(fixed, moving, 0, "affine_register_gpu") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "affine_register_gpu") != 0) return -1;
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];
     int mD=moving->data.shape[2], mH=moving->data.shape[3], mW=moving->data.shape[4];

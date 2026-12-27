@@ -18,11 +18,13 @@
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
  *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #include "cfireants/registration.h"
 #include "cfireants/interpolator.h"
 #include "cfireants/losses.h"
+#include "cfireants/mask.h"
 #include "cfireants/utils.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +56,7 @@ int greedy_register(const image_t *fixed, const image_t *moving,
                     greedy_opts_t opts, greedy_result_t *result) {
     if (greedy_result_init(result) != 0) return -1;
     if (image_check_planes(fixed, moving, 1, "greedy_register") != 0) return -1;
+    if (mask_check(fixed, moving, opts.fixed_mask, opts.moving_mask, "greedy_register") != 0) return -1;
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];
 
@@ -112,6 +115,11 @@ int greedy_register(const image_t *fixed, const image_t *moving,
             tensor_view(&moving_down, &moving->data);
             mdD = mD; mdH = mH; mdW = mW;
         }
+
+        mask_level_t mask;
+        int f_size[3] = {dD, dH, dW}, m_size[3] = {mdD, mdH, mdW};
+        if (mask_level_build(fixed, moving, opts.fixed_mask, opts.moving_mask, f_size, m_size,
+                             0, &fixed_down, &moving_down, &mask) != 0) return -1;
 
         /* Resize displacement field to current scale */
         if (disp.data == NULL) {
@@ -203,7 +211,11 @@ int greedy_register(const image_t *fixed, const image_t *moving,
             /* 3. CC loss + gradient */
             float loss;
             tensor_t grad_moved;
-            cpu_cc_loss_3d(&moved, &fixed_down, opts.cc_kernel_size, &loss, &grad_moved);
+            if (mask.on)
+                mask_cc_loss(&mask, &moved, &fixed_down, &sampling_grid, opts.cc_kernel_size,
+                             &loss, &grad_moved);
+            else
+                cpu_cc_loss_3d(&moved, &fixed_down, opts.cc_kernel_size, &loss, &grad_moved);
 
             /* 4. Backward through grid_sample */
             tensor_t grad_grid;
@@ -244,10 +256,11 @@ int greedy_register(const image_t *fixed, const image_t *moving,
 
         free(adam_dir);
         tensor_free(&base_grid);
-        if (scale > 1) {
+        if (scale > 1 || mask.on) {
             tensor_free(&fixed_down);
             tensor_free(&moving_down);
         }
+        mask_level_free(&mask);
     }
 
     /* Free Adam state from last scale */
@@ -304,6 +317,9 @@ int greedy_register(const image_t *fixed, const image_t *moving,
 
         cpu_grid_sample_3d_forward(&moving->data, &full_sg, &result->moved, 1);
         cpu_cc_loss_3d(&result->moved, &fixed->data, 9, &result->ncc_loss, NULL);
+        if (opts.fixed_mask || opts.moving_mask)
+            mask_final_ncc(fixed, moving, opts.fixed_mask, opts.moving_mask,
+                           &full_sg, &result->ncc_loss);
 
         tensor_free(&full_sg);
         if (full_disp.owns_data) tensor_free(&full_disp);

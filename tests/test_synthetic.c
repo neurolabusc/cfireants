@@ -16,7 +16,9 @@
 #include "cfireants/tensor.h"
 #include "cfireants/image.h"
 #include "cfireants/registration.h"
+#include "cfireants/losses.h"
 #include "cfireants/utils.h"
+#include "cfireants/mask.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -718,6 +720,254 @@ static void test_thin_stacks(void) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* 5. Masks for missing tissue                                         */
+/* ------------------------------------------------------------------ */
+
+/* Set the voxels of a box to 0 in the image and, if given, in the mask */
+static void cut_box(image_t *img, image_t *mask, const int lo[3], const int hi[3]) {
+    int nx = img->data.shape[4], ny = img->data.shape[3], nz = img->data.shape[2];
+    for (int z = lo[2]; z < hi[2] && z < nz; z++)
+        for (int y = lo[1]; y < hi[1]; y++)
+            for (int x = lo[0]; x < hi[0]; x++) {
+                size_t i = ((size_t)z * ny + y) * nx + x;
+                tensor_data_f32(&img->data)[i] = 0;
+                if (mask) tensor_data_f32(&mask->data)[i] = 0;
+            }
+}
+
+static void test_masked_gradient(void) {
+    /* The loss against its gradient, by central differences in a few voxels */
+    const double sp[3] = {1, 1, 1}, c[3] = {8, 8, 5};
+    truth_t T;
+    identity_truth(&T, c);
+    T.amp = 1.5;
+    image_t a, b, w;
+    if (make_image(&a, 18, 16, 10, sp, &AXIAL, &T) != 0 ||
+        make_image(&b, 18, 16, 10, sp, &AXIAL, NULL) != 0 ||
+        make_image(&w, 18, 16, 10, sp, &AXIAL, NULL) != 0) { n_fail++; return; }
+    float *A = tensor_data_f32(&a.data), *W = tensor_data_f32(&w.data);
+    for (size_t i = 0; i < a.data.numel; i++) {
+        A[i] /= 50; tensor_data_f32(&b.data)[i] /= 50;
+        W[i] = (i % 18 > 5 && i % 18 < 10) ? 0.0f : (i % 7 == 0 ? 0.4f : 1.0f);
+    }
+    tensor_t g;
+    float loss;
+    if (cpu_cc_loss_masked_3d(&a.data, &b.data, W, 5, &loss, &g) != 0) { n_fail++; return; }
+    double err = 0, size = 0;
+    for (size_t i = 3; i < a.data.numel; i += 97) {
+        float keep = A[i], lp, lm;
+        A[i] = keep + 0.02f; cpu_cc_loss_masked_3d(&a.data, &b.data, W, 5, &lp, NULL);
+        A[i] = keep - 0.02f; cpu_cc_loss_masked_3d(&a.data, &b.data, W, 5, &lm, NULL);
+        A[i] = keep;
+        double d = (lp - lm) / 0.04 - tensor_data_f32(&g)[i];
+        err += d * d; size += tensor_data_f32(&g)[i] * tensor_data_f32(&g)[i];
+    }
+    check(sqrt(err / size) < 0.02, "CPU", "gradient of the masked CC, relative error", sqrt(err / size), 0.02);
+
+    /* Whatever a masked voxel holds must not matter */
+    for (size_t i = 0; i < w.data.numel; i++) W[i] = i % 18 > 5 && i % 18 < 10 ? 0.0f : 1.0f;
+    float l0, l1;
+    cpu_cc_loss_masked_3d(&a.data, &b.data, W, 5, &l0, NULL);
+    for (size_t i = 0; i < w.data.numel; i++) if (W[i] == 0) A[i] = 1e4f;
+    cpu_cc_loss_masked_3d(&a.data, &b.data, W, 5, &l1, NULL);
+    check(l0 == l1, "CPU", "masked voxels have no influence on the loss", l1 - l0, 0);
+    tensor_free(&g); image_free(&a); image_free(&b); image_free(&w);
+}
+
+static void test_masks(void) {
+    printf("\n  Missing tissue: boxes of zeros in both images (error in the valid part, mm):\n");
+    test_masked_gradient();
+    /* A plane and a volume; two boxes missing in the fixed image, one in the moving */
+    const int dims[2][3] = {{128, 112, 1}, {56, 52, 40}};
+    const int box[2][3][2][3] = {
+        {{{20, 15, 0}, {52, 45, 1}}, {{80, 60, 0}, {108, 100, 1}}, {{58, 18, 0}, {90, 44, 1}}},
+        {{{8, 8, 6}, {22, 24, 30}}, {{34, 28, 10}, {46, 46, 34}}, {{26, 6, 8}, {42, 22, 26}}}};
+    const char *shape[2] = {"plane", "volume"}, *mname[3] = {"Affine", "Greedy", "SyN"};
+    const double sp[3] = {1, 1, 1};
+    static const int scales[3] = {4, 2, 1}, iters[3] = {80, 60, 40}, aiters[3] = {200, 150, 100};
+    char what[96];
+    for (int g = 0; g < 2; g++) {
+        int nx = dims[g][0], ny = dims[g][1], nz = dims[g][2];
+        double c[3] = {nx / 2.0, ny / 2.0, g ? nz / 2.0 : 0};
+        for (int method = 0; method < 3; method++) {
+            truth_t T;
+            identity_truth(&T, c);
+            if (method == 0) plane_affine(&T, 3, 0.94, 0.8, -0.5);
+            else { T.amp = 2.0; T.flat = !g; }
+            image_t f, m, fm, mm;
+            if (make_image(&f, nx, ny, nz, sp, &AXIAL, &T) != 0 ||
+                make_image(&m, nx, ny, nz, sp, &AXIAL, NULL) != 0 ||
+                make_image(&fm, nx, ny, nz, sp, &AXIAL, NULL) != 0 ||
+                make_image(&mm, nx, ny, nz, sp, &AXIAL, NULL) != 0) { n_fail++; return; }
+            tensor_fill_f32(&fm.data, 1); tensor_fill_f32(&mm.data, 1);
+            cut_box(&f, &fm, box[g][0][0], box[g][0][1]);
+            cut_box(&f, &fm, box[g][1][0], box[g][1][1]);
+            cut_box(&m, &mm, box[g][2][0], box[g][2][1]);
+            double err[2] = {1e9, 1e9};
+            for (int use = 0; use < 2; use++) {
+                const image_t *pf = use ? &fm : NULL, *pm = use ? &mm : NULL;
+                tensor_t disp = {0}, u = {0};
+                float A[4][4];
+                memcpy(A, ID44, sizeof(A));
+                int rc;
+                if (method == 0) {
+                    affine_result_t r;
+                    affine_opts_t o = {.n_scales = 3, .scales = scales, .iterations = aiters,
+                        .loss_type = LOSS_CC, .cc_kernel_size = 7, .lr = 5e-3f, .tolerance = 1e-6f,
+                        .max_tolerance_iters = 10, .fixed_mask = pf, .moving_mask = pm};
+                    rc = affine_register(&f, &m, NULL, o, &r);
+                    double size[2] = {nx - 1, ny - 1};
+                    if (rc == 0) err[use] = affine_error(r.affine_mat, &T, &AXIAL, size);
+                } else if (method == 1) {
+                    greedy_result_t r = {0};
+                    greedy_opts_t o = {.n_scales = 3, .scales = scales, .iterations = iters,
+                        .cc_kernel_size = 7, .lr = 0.25f, .smooth_warp_sigma = 0.5f,
+                        .smooth_grad_sigma = 1.5f, .tolerance = 1e-6f, .max_tolerance_iters = 10,
+                        .fixed_mask = pf, .moving_mask = pm};
+                    rc = greedy_register(&f, &m, A, o, &r);
+                    disp = r.disp;
+                    tensor_free(&r.moved);
+                } else {
+                    syn_result_t r = {0};
+                    syn_opts_t o = {.n_scales = 3, .scales = scales, .iterations = iters,
+                        .cc_kernel_size = 7, .lr = 0.25f, .smooth_warp_sigma = 0.5f,
+                        .smooth_grad_sigma = 1.5f, .tolerance = 1e-6f, .max_tolerance_iters = 10,
+                        .fixed_mask = pf, .moving_mask = pm};
+                    rc = syn_register(&f, &m, A, o, &r);
+                    if (rc == 0) rc = syn_total_disp(&r, nz, ny, nx, &disp);
+                    tensor_free(&r.fwd_disp); tensor_free(&r.rev_disp); tensor_free(&r.moved);
+                }
+                if (method > 0 && rc == 0 && transform_disp_to_mm(&f, &m, A, &disp, &u) == 0) {
+                    /* Valid voxels away from the border, close to a gap or not */
+                    double sum = 0; int n = 0;
+                    const float *d = tensor_data_f32(&u), *v = tensor_data_f32(&fm.data);
+                    for (int z = g ? 6 : 0; z < (g ? nz - 6 : 1); z++)
+                        for (int y = 8; y < ny - 8; y++)
+                            for (int x = 8; x < nx - 8; x++) {
+                                size_t i = ((size_t)z * ny + y) * nx + x;
+                                double p[3] = {x, y, z}, q[3], d2 = 0;
+                                if (v[i] == 0) continue;
+                                truth_map(&T, p, q);
+                                for (int k = 0; k < 3; k++)
+                                    d2 += (p[k] + d[i*3+k] - q[k]) * (p[k] + d[i*3+k] - q[k]);
+                                sum += sqrt(d2); n++;
+                            }
+                    err[use] = sum / n;
+                }
+                tensor_free(&disp); tensor_free(&u);
+            }
+            snprintf(what, sizeof(what), "%s, %s: %.3f without masks, with", shape[g], mname[method], err[0]);
+            check(err[1] < 0.35 && err[1] < 0.8 * err[0], "CPU", what, err[1], 0.35);
+            image_free(&f); image_free(&m); image_free(&fm); image_free(&mm);
+        }
+    }
+
+    /* What a masked voxel holds must not matter, not even NaN */
+    for (int g = 0; g < 2; g++) {
+        int nx = dims[g][0], ny = dims[g][1], nz = dims[g][2];
+        double c[3] = {nx / 2.0, ny / 2.0, g ? nz / 2.0 : 0};
+        truth_t T;
+        identity_truth(&T, c);
+        T.amp = 2.0; T.flat = !g;
+        const float fill[3] = {0, NAN, -5000};
+        tensor_t out[3][5] = {{{0}}};
+        float lin[3][28];
+        for (int k = 0; k < 3; k++) {
+            image_t f, m, fm, mm;
+            if (make_image(&f, nx, ny, nz, sp, &AXIAL, &T) != 0 ||
+                make_image(&m, nx, ny, nz, sp, &AXIAL, NULL) != 0 ||
+                make_image(&fm, nx, ny, nz, sp, &AXIAL, NULL) != 0 ||
+                make_image(&mm, nx, ny, nz, sp, &AXIAL, NULL) != 0) { n_fail++; return; }
+            tensor_fill_f32(&fm.data, 1); tensor_fill_f32(&mm.data, 1);
+            cut_box(&f, &fm, box[g][0][0], box[g][0][1]);
+            cut_box(&m, &mm, box[g][2][0], box[g][2][1]);
+            for (size_t i = 0; i < f.data.numel; i++) {
+                if (tensor_data_f32(&fm.data)[i] == 0) tensor_data_f32(&f.data)[i] = fill[k];
+                if (tensor_data_f32(&mm.data)[i] == 0) tensor_data_f32(&m.data)[i] = fill[k];
+            }
+            static const int s2[2] = {2, 1}, i2[2] = {30, 10};
+            rigid_opts_t ro = {.n_scales = 2, .scales = s2, .iterations = i2, .loss_type = LOSS_CC,
+                .cc_kernel_size = 5, .lr = 5e-3f, .tolerance = 1e-6f, .max_tolerance_iters = 10,
+                .fixed_mask = &fm, .moving_mask = &mm};
+            affine_opts_t ao = {.n_scales = 2, .scales = s2, .iterations = i2, .loss_type = LOSS_CC,
+                .cc_kernel_size = 5, .lr = 5e-3f, .tolerance = 1e-6f, .max_tolerance_iters = 10,
+                .fixed_mask = &fm, .moving_mask = &mm};
+            greedy_opts_t go = {.n_scales = 2, .scales = s2, .iterations = i2, .cc_kernel_size = 5,
+                .lr = 0.25f, .smooth_warp_sigma = 0.5f, .smooth_grad_sigma = 1.5f, .tolerance = 1e-6f,
+                .max_tolerance_iters = 10, .fixed_mask = &fm, .moving_mask = &mm};
+            syn_opts_t so = {.n_scales = 2, .scales = s2, .iterations = i2, .cc_kernel_size = 5,
+                .lr = 0.25f, .smooth_warp_sigma = 0.5f, .smooth_grad_sigma = 1.5f, .tolerance = 1e-6f,
+                .max_tolerance_iters = 10, .fixed_mask = &fm, .moving_mask = &mm};
+            rigid_result_t rr; affine_result_t ar; greedy_result_t gr = {0}; syn_result_t sr = {0};
+            if (rigid_register(&f, &m, NULL, ro, &rr) != 0 || affine_register(&f, &m, NULL, ao, &ar) != 0 ||
+                greedy_register(&f, &m, ID44, go, &gr) != 0 || syn_register(&f, &m, ID44, so, &sr) != 0) {
+                n_fail++; return;
+            }
+            memcpy(lin[k], ar.affine_mat, 12 * sizeof(float));
+            memcpy(lin[k] + 12, rr.rigid_mat, 12 * sizeof(float));
+            lin[k][24] = rr.ncc_loss; lin[k][25] = ar.ncc_loss;
+            lin[k][26] = gr.ncc_loss; lin[k][27] = sr.ncc_loss;
+            out[k][0] = gr.disp; out[k][1] = sr.fwd_disp; out[k][2] = sr.rev_disp;
+            out[k][3] = gr.moved; out[k][4] = sr.moved;
+            image_free(&f); image_free(&m); image_free(&fm); image_free(&mm);
+        }
+        int same = cpu_all_finite(lin[0], 28);
+        for (int k = 1; k < 3; k++) {
+            same &= memcmp(lin[k], lin[0], sizeof(lin[0])) == 0;
+            for (int j = 0; j < 3; j++)
+                same &= cpu_all_finite(tensor_data_f32(&out[0][j]), out[0][j].numel) &&
+                        memcmp(out[k][j].data, out[0][j].data, out[0][j].numel * sizeof(float)) == 0;
+        }
+        snprintf(what, sizeof(what), "%s: 0, NaN or -5000 under a mask, same result", shape[g]);
+        check(same, "CPU", what, same, 1);
+        for (int k = 0; k < 3; k++) for (int j = 0; j < 5; j++) tensor_free(&out[k][j]);
+    }
+
+    /* A mask file with two volumes stops, as any image file does */
+    {
+        const char *path = "test_synthetic_4d.nii";
+        const grid_t two = {AXIAL, {1, 1, 1}, {32, 32, 32}};
+        image_t img, mask;
+        if (make_image(&img, 32, 32, 16, sp, &AXIAL, NULL) != 0 ||
+            make_image(&mask, 32, 32, 32, sp, &AXIAL, NULL) != 0) { n_fail++; return; }
+        write_grid(path, &two, &mask);
+        FILE *fp = fopen(path, "r+b");          /* 32 planes become 2 x 16 */
+        const short dim[5] = {4, 32, 32, 16, 2};
+        int ok = fp && fseek(fp, 40, SEEK_SET) == 0 && fwrite(dim, 2, 5, fp) == 5;
+        if (fp) fclose(fp);
+        image_free(&mask);
+        ok = ok && mask_load(&mask, path, &img, "--fixed-mask") != 0;
+        check(ok, "CPU", "refuses a mask with two volumes", ok, 1);
+        image_free(&mask); image_free(&img);
+        remove(path);
+    }
+
+    /* What masks cannot do has to stop */
+    image_t f, m, wrong;
+    if (make_image(&f, 32, 32, 16, sp, &AXIAL, NULL) != 0 ||
+        make_image(&m, 32, 32, 16, sp, &AXIAL, NULL) != 0 ||
+        make_image(&wrong, 32, 16, 32, sp, &AXIAL, NULL) != 0) { n_fail++; return; }
+    for (int bk = 0; bk < N_BK; bk++) {
+        if (!have[bk]) continue;
+        rigid_opts_t ro = {.loss_type = LOSS_CC, .cc_kernel_size = 5, .fixed_mask = bk ? &f : &wrong};
+        affine_opts_t ao = {.loss_type = LOSS_CC, .cc_kernel_size = 5, .fixed_mask = bk ? &f : &wrong};
+        greedy_opts_t go = {.cc_kernel_size = 5, .moving_mask = bk ? &m : &wrong};
+        syn_opts_t so = {.cc_kernel_size = 5, .moving_mask = bk ? &m : &wrong};
+        rigid_result_t rr; affine_result_t ar; greedy_result_t gr; syn_result_t sr;
+        int all = run_rigid(bk, &f, &m, NULL, ro, &rr) != 0 && run_affine(bk, &f, &m, NULL, ao, &ar) != 0 &&
+                  run_greedy(bk, &f, &m, ID44, go, &gr) != 0 && run_syn(bk, &f, &m, ID44, so, &sr) != 0;
+        check(all, BK_NAME[bk], bk ? "refuses masks" : "refuses a mask of another size", all, 1);
+        if (bk == BK_CPU) {
+            ro.loss_type = ao.loss_type = LOSS_MI;
+            ro.fixed_mask = ao.fixed_mask = &f;
+            all = run_rigid(bk, &f, &m, NULL, ro, &rr) != 0 && run_affine(bk, &f, &m, NULL, ao, &ar) != 0;
+            check(all, "CPU", "refuses a mask with the MI metric", all, 1);
+        }
+    }
+    image_free(&f); image_free(&m); image_free(&wrong);
+}
+
 int main(void) {
     cfireants_verbose = 0;
     cfireants_init_cpu();
@@ -740,6 +990,7 @@ int main(void) {
     test_plane_moments();
     test_transform_files();
     test_thin_stacks();
+    test_masks();
 
     printf("\n%s\n", n_fail ? "FAILED" : "PASSED");
     cfireants_cleanup();

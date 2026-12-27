@@ -19,16 +19,31 @@
  *   - single planes (nz = 1)
  *   - option to write the affine and the displacement field
  *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #include "cfireants/registration.h"
 #include "cfireants/interpolator.h"
 #include "cfireants/losses.h"
+#include "cfireants/mask.h"
 #include "cfireants/utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+/* CC over valid voxels, with the gradient for each of the two warped images. The
+ * loss is symmetric, so the second gradient is the first one with swapped roles. */
+static void masked_cc_both(const mask_level_t *mask, const tensor_t *moved,
+                           const tensor_t *fixed_warped, const tensor_t *fwd_grid,
+                           const tensor_t *rev_grid, int ks, float *loss,
+                           tensor_t *grad_moved, tensor_t *grad_fixed_warped) {
+    tensor_t w;
+    mask_weights(mask, fwd_grid, rev_grid, &w);
+    cpu_cc_loss_masked_3d(moved, fixed_warped, tensor_data_f32(&w), ks, loss, grad_moved);
+    cpu_cc_loss_masked_3d(fixed_warped, moved, tensor_data_f32(&w), ks, NULL, grad_fixed_warped);
+    tensor_free(&w);
+}
 
 /* Separable Gaussian blur on [D,H,W,3] interleaved displacement field (in-place) */
 int syn_register(const image_t *fixed, const image_t *moving,
@@ -36,6 +51,7 @@ int syn_register(const image_t *fixed, const image_t *moving,
                  syn_opts_t opts, syn_result_t *result) {
     memset(result, 0, sizeof(syn_result_t));
     if (image_check_planes(fixed, moving, 1, "syn_register") != 0) return -1;
+    if (mask_check(fixed, moving, opts.fixed_mask, opts.moving_mask, "syn_register") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];
@@ -122,6 +138,11 @@ int syn_register(const image_t *fixed, const image_t *moving,
             tensor_view(&moving_blur, &moving->data);
         }
 
+        mask_level_t mask;
+        int f_size[3] = {dD, dH, dW}, m_size[3] = {mD, mH, mW};
+        if (mask_level_build(fixed, moving, opts.fixed_mask, opts.moving_mask, f_size, m_size,
+                             scale > 1, &fixed_down, &moving_blur, &mask) != 0) return -1;
+
         long spatial = (long)dD * dH * dW;
         size_t n3 = (size_t)spatial * 3;
 
@@ -189,8 +210,12 @@ int syn_register(const image_t *fixed, const image_t *moving,
             /* 4. Fused CC loss — matching Metal fused_cc.cu exactly */
             float loss;
             tensor_t grad_moved, grad_fixed_warped;
-            cpu_fused_cc_loss(&moved, &fixed_warped, opts.cc_kernel_size, &loss,
-                               &grad_moved, &grad_fixed_warped);
+            if (mask.on)
+                masked_cc_both(&mask, &moved, &fixed_warped, &fwd_sg, &rev_sg,
+                               opts.cc_kernel_size, &loss, &grad_moved, &grad_fixed_warped);
+            else
+                cpu_fused_cc_loss(&moved, &fixed_warped, opts.cc_kernel_size, &loss,
+                                   &grad_moved, &grad_fixed_warped);
 
             /* 5. Backward through grid_sample */
             tensor_t grad_fwd_grid, grad_rev_grid;
@@ -238,7 +263,8 @@ int syn_register(const image_t *fixed, const image_t *moving,
 
         free(adam_dir_fwd); free(adam_dir_rev);
         tensor_free(&fwd_base); tensor_free(&rev_base);
-        if (scale > 1) { tensor_free(&fixed_down); tensor_free(&moving_blur); }
+        if (scale > 1 || mask.on) { tensor_free(&fixed_down); tensor_free(&moving_blur); }
+        mask_level_free(&mask);
     }
 
     /* Free WarpAdam state */
@@ -255,6 +281,17 @@ int syn_register(const image_t *fixed, const image_t *moving,
         syn_evaluate(fixed, moving, result, &moved_eval);
         result->moved = moved_eval;
         cpu_cc_loss_3d(&moved_eval, &fixed->data, 9, &result->ncc_loss, NULL);
+        if (opts.fixed_mask || opts.moving_mask) {
+            tensor_t grid, total;
+            affine_grid_3d(&combined_aff, fixed->data.shape + 2, &grid);
+            if (syn_total_disp(result, fD, fH, fW, &total) == 0) {
+                for (size_t i = 0; i < grid.numel; i++)
+                    tensor_data_f32(&grid)[i] += tensor_data_f32(&total)[i];
+                mask_final_ncc(fixed, moving, opts.fixed_mask, opts.moving_mask,
+                               &grid, &result->ncc_loss);
+            }
+            tensor_free(&grid); tensor_free(&total);
+        }
     }
 
     tensor_free(&combined_aff);
