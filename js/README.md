@@ -8,17 +8,14 @@ deformable alignment on a threaded CPU or WebGPU backend. Two NIfTI
 > `cfireants`, a pure C reimplementation of
 > [FireANTs](https://github.com/rohitrango/FireANTs) — **the files have been
 > changed**, none of the original Python is carried over, and this package is
-> not endorsed by the FireANTs authors. It is distributed under the FireANTs
-> License v1.0 (`LICENSE`), whose section 4 requires the copyright notices,
-> license text and bibliography to travel with it; see
+> not endorsed by the FireANTs authors. It is distributed under the Apache
+> License 2.0 (`LICENSE`), as FireANTs itself since September 13, 2026; see
 > [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md), which carries the
-> citations. **If you publish work using this, cite the FireANTs paper.**
+> attribution and the citations. **If you publish work using this, cite the FireANTs paper.**
 >
-> **Public package attachment is gated pending redistribution review.** Section
-> 4(a) enumerates the permitted forms of redistribution, and an npm package is
-> neither the original repository nor a wheel on a package manager named in the
-> project's documentation. 4(a)(iii) (a modified fork retaining notices and
-> bibliography) is the clause this package relies on. The release workflow will
+> **Public package attachment is still gated.** The earlier FireANTs License 1.0
+> listed the permitted forms of redistribution, and an npm package was not
+> clearly one of them. Apache 2.0 has no such list. The release workflow will
 > build and test the tarball, but will not attach it publicly until the repository
 > variable `CFIREANTS_NPM_REDISTRIBUTION_APPROVED` is explicitly set to `true`
 > after written clearance or a reviewed interpretation has been recorded.

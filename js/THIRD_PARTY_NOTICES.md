@@ -3,22 +3,20 @@
 ## FireANTs
 
 This package is a **derivative work of FireANTs** and is distributed under the
-FireANTs License, Version 1.0 (July 2025), a copy of which travels with it as
-`LICENSE`. FireANTs is <https://github.com/rohitrango/FireANTs>, by Rohit Jena
-and collaborators at the University of Pennsylvania.
+Apache License, Version 2.0, a copy of which travels with it as `LICENSE`.
+FireANTs itself changed from the FireANTs License 1.0 to Apache 2.0 on
+September 13, 2026. FireANTs is <https://github.com/rohitrango/FireANTs>, by Rohit Jena
+and collaborators at the University of Pennsylvania. Copyright (c) Rohit Jena.
 
 **Files have been changed.** The wasm module this package loads is compiled from
 `cfireants`, a pure C reimplementation of FireANTs (upstream commit `0d13a3f`)
 written for CPU, CUDA, Metal and WebGPU. None of the original Python source is
 carried over; the algorithms, the multi-scale schedule, the WarpAdam optimizer,
 the CC and MI metrics and the numerical conventions are ports, verified against
-the Python reference. It is a fork in the sense of section 4(a)(iii) of the
-License and it is not endorsed by the FireANTs authors.
+the Python reference. It is not endorsed by the FireANTs authors.
 
-Section 4 of that License requires that redistribution retain the original
-copyright notices, the license text, and **the bibliography references and
-research papers cited in the project's documentation**. That bibliography
-follows. The upstream repository's documentation is authoritative; if it cites
+Please cite the papers below if you publish work that uses this package. The
+upstream repository's documentation is authoritative; if it cites
 work not listed here, that omission is a bug in this file and not a waiver.
 
 ```bibtex
