@@ -10,6 +10,9 @@
  *   - MI loss (histogram + gradient)
  *
  * These are called from the registration loops (linear_webgpu.c, etc.)
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "webgpu_context.h"
@@ -101,6 +104,10 @@ void wgpu_blur_disp_dhw3(WGPUBuffer data, WGPUBuffer scratch,
     for (int axis = 0; axis < 3; axis++) {
         WGPUBuffer src_buf = (axis % 2 == 0) ? data : scratch;
         WGPUBuffer dst_buf = (axis % 2 == 0) ? scratch : data;
+        if (axis == 0 && D == 1) {   /* a single plane has no depth to smooth */
+            wgpu_copy_buffer(data, scratch, sz);
+            continue;
+        }
 
         p_t p = { D, H, W, klen, axis, 0, 0, 0 };
         WGPUBuffer pb = make_params(&p, sizeof(p));

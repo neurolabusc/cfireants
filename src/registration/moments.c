@@ -7,6 +7,9 @@
  * 3. SVD of moment matrices to extract principal axes
  * 4. Test orientation candidates to resolve sign ambiguity
  * 5. Output rotation Rf and translation tf in physical space
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "cfireants/registration.h"
@@ -285,6 +288,12 @@ static float eval_candidate_cc(const image_t *fixed, const image_t *moving,
 int moments_register(const image_t *fixed, const image_t *moving,
                      moments_opts_t opts, moments_result_t *result) {
     memset(result, 0, sizeof(moments_result_t));
+    if (image_check_planes(fixed, moving, 1, "moments_register") != 0) return -1;
+
+    /* Single planes: the third eigenvalue is 0 and its axis is the normal */
+    const int plane = image_is_plane(fixed);
+    double plane_nf[3], plane_nm[3], plane_dot = 0;
+    if (plane) plane_dot = image_plane_normals(fixed, moving, plane_nf, plane_nm);
 
     int D_f = fixed->data.shape[2], H_f = fixed->data.shape[3], W_f = fixed->data.shape[4];
     int D_m = moving->data.shape[2], H_m = moving->data.shape[3], W_m = moving->data.shape[4];
@@ -332,8 +341,9 @@ int moments_register(const image_t *fixed, const image_t *moving,
         /* Check eigenvalue condition: if either image has nearly degenerate
          * eigenvalues (ratio < 1.5), the SVD axes are poorly determined.
          * In that case, evaluate identity candidates as alternatives. */
-        float cond_f = (S_f[2] > 1e-6f) ? S_f[0] / S_f[2] : 1e6f;
-        float cond_m = (S_m[2] > 1e-6f) ? S_m[0] / S_m[2] : 1e6f;
+        int least = plane ? 1 : 2;
+        float cond_f = (S_f[least] > 1e-6f) ? S_f[0] / S_f[least] : 1e6f;
+        float cond_m = (S_m[least] > 1e-6f) ? S_m[0] / S_m[least] : 1e6f;
         int degenerate = (cond_f < 1.3f || cond_m < 1.3f);
         if (degenerate && cfireants_verbose >= 2)
             fprintf(stderr, "  Eigenvalues degenerate (cond_f=%.2f, cond_m=%.2f)\n",
@@ -400,7 +410,7 @@ int moments_register(const image_t *fixed, const image_t *moving,
         /* Evaluate each candidate (GPU-accelerated if available) */
         void *gpu_state = NULL;
 #ifdef CFIREANTS_HAS_CUDA
-        gpu_state = moments_gpu_init(fixed, moving);
+        if (!plane) gpu_state = moments_gpu_init(fixed, moving);
 #endif
         float best_loss = 1e30f;
         int best_idx = 0;
@@ -415,6 +425,18 @@ int moments_register(const image_t *fixed, const image_t *moving,
             /* Transpose: R = R_cand^T */
             float Rt[3][3];
             mat3_transpose(Rt, R_cand);
+
+            /* Turning a plane over mirrors its image, so a rotation that flips
+             * the normal is not a proper candidate. Each such image comes back
+             * from the other set (--orientation antirot or both). Planes at a
+             * large angle to each other do not say which side is up: try all. */
+            if (plane && plane_dot >= 0.5) {
+                double side = 0;
+                for (int i = 0; i < 3; i++)
+                    for (int j = 0; j < 3; j++)
+                        side += plane_nm[i] * Rt[i][j] * plane_nf[j];
+                if (side < 0) continue;
+            }
 
             /* Build affine for this candidate */
             float aff[3][4];
@@ -471,7 +493,7 @@ int moments_register(const image_t *fixed, const image_t *moving,
             double fov_z = fabs(fixed->meta.px2phy.m[2][0]) * fixed->meta.size[0]
                          + fabs(fixed->meta.px2phy.m[2][1]) * fixed->meta.size[1]
                          + fabs(fixed->meta.px2phy.m[2][2]) * fixed->meta.size[2];
-            if (fov_z > 120.0) {
+            if (fov_z > 120.0 && !plane) {
                 float com_tz = com_m[2] - com_f[2]; /* COM z-offset */
                 float offsets[] = { -30.0f, -15.0f, 15.0f, 30.0f };
                 int n_offsets = 4;
@@ -542,6 +564,13 @@ int moments_register(const image_t *fixed, const image_t *moving,
         for (int j = 0; j < 3; j++)
             result->affine[i][j] = result->Rf[i][j];
         result->affine[i][3] = result->tf[i];
+    }
+    if (plane) {
+        image_plane_align_affine(fixed, moving, result->affine);
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) result->Rf[i][j] = result->affine[i][j];
+            result->tf[i] = result->affine[i][3];
+        }
     }
 
     free(coords_f);

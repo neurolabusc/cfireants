@@ -1,4 +1,4 @@
-# Modified from upstream cfireants, 2026-12: test_synthetic added
+# Modified from upstream cfireants, 2026-12: src/plane.c and test_synthetic added
 cmake_minimum_required(VERSION 3.18)
 project(cfireants C)
 
@@ -36,6 +36,7 @@ add_library(cfireants STATIC
     src/tensor.c
     src/nifti_io.c
     src/image.c
+    src/plane.c
     src/interpolator.c
     src/losses.c
     src/utils.c

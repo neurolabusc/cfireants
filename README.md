@@ -137,6 +137,18 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 
 - `-o <file>` — Moving image resampled into fixed space (registration mode), or skull-stripped fixed image (when `--skullstrip` used)
 
+### Single planes
+
+Two images with one plane each (`nz` = 1, or a 2-D NIfTI file) register in the plane, at any
+orientation in space, on the CPU and WebGPU backends:
+
+```bash
+cfireants_reg -f slice_a.nii.gz -m slice_b.nii.gz --greedy -o wslice_b.nii.gz
+```
+
+The distance between the two planes is ignored. A plane against a volume, and planes on the
+CUDA and Metal backends, stop with a message. Stacks of 2 to 7 planes run as volumes, as before.
+
 ### Skull stripping
 
 Register a template to a subject, then warp a brain mask to strip non-brain tissue:
@@ -276,3 +288,5 @@ See [validate/README.md](validate/README.md) for expected NCC values, timing, an
 FireANTs License version 1.0 — see [`LICENSE`](LICENSE). This is a derivative work: no
 FireANTs source is carried over, and it is not endorsed by the FireANTs authors. If you
 publish work using it, cite the FireANTs paper.
+
+<!-- Modified from upstream cfireants, 2026-12: see the git log of this file. -->

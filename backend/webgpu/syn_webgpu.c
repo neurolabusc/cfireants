@@ -6,6 +6,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - apply the warp when the last shrink factor is not 1
+ *   - single planes (nz = 1)
  */
 
 #include "webgpu_context.h"
@@ -88,6 +89,7 @@ int syn_register_webgpu(const image_t *fixed, const image_t *moving,
 {
     wgpu_clear_fatal_error();
     memset(result,0,sizeof(syn_result_t));
+    if(image_check_planes(fixed,moving,1,"syn_register_webgpu")!=0) return -1;
     memcpy(result->affine_44,init_affine_44,64);
 
     int fD=fixed->data.shape[2],fH=fixed->data.shape[3],fW=fixed->data.shape[4];
@@ -124,7 +126,7 @@ int syn_register_webgpu(const image_t *fixed, const image_t *moving,
     for(int si=0;si<opts.n_scales;si++){
         int scale=opts.scales[si],iters=opts.iterations[si];
         int dD=(scale>1)?fD/scale:fD,dH=(scale>1)?fH/scale:fH,dW=(scale>1)?fW/scale:fW;
-        if(dD<8)dD=8;if(dH<8)dH=8;if(dW<8)dW=8;if(scale==1){dD=fD;dH=fH;dW=fW;}
+        if(dD<8)dD=(fD==1)?1:8;if(dH<8)dH=8;if(dW<8)dW=8;if(scale==1){dD=fD;dH=fH;dW=fW;}
         int mdD=mD,mdH=mH,mdW=mW; /* SyN: moving not downsampled */
         long sp=(long)dD*dH*dW,n3=sp*3;
 

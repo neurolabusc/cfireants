@@ -1,5 +1,8 @@
 /*
  * registration.h - Registration algorithms for cfireants
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #ifndef CFIREANTS_REGISTRATION_H
@@ -127,6 +130,18 @@ int rigid_register_metal(const image_t *fixed, const image_t *moving,
                           const moments_result_t *moments_init,
                           rigid_opts_t opts, rigid_result_t *result);
 #endif
+
+/* Rigid registration of two single planes, for any backend's optimizer.
+ * Tilting a plane out of itself shows up in its image as a shrink, which a
+ * rigid fit must not use. So the optimizer runs in the frame of the planes,
+ * where the gradient of a tilt is exactly 0, and the result is mapped back. */
+typedef int (*rigid_register_fn)(const image_t *, const image_t *,
+                                 const moments_result_t *, rigid_opts_t,
+                                 rigid_result_t *);
+int plane_rigid_register(rigid_register_fn optimize,
+                         const image_t *fixed, const image_t *moving,
+                         const moments_result_t *moments_init,
+                         rigid_opts_t opts, rigid_result_t *result);
 
 /* ------------------------------------------------------------------ */
 /* Affine registration                                                 */

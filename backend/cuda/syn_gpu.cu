@@ -19,6 +19,9 @@
  *
  * For evaluation: forward warp only (full warp composition with inverse
  * would require iterative inversion, deferred for now).
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - refuse single planes
  */
 
 #include <cuda_runtime.h>
@@ -112,6 +115,7 @@ int syn_register_gpu(const image_t *fixed, const image_t *moving,
                      syn_opts_t opts, syn_result_t *result)
 {
     memset(result, 0, sizeof(syn_result_t));
+    if (image_check_planes(fixed, moving, 0, "syn_register_gpu") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];

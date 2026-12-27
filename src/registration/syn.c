@@ -14,6 +14,9 @@
  *   6. Smooth gradients
  *   7. WarpAdam: moments, direction, normalize, scale
  *   8. Compositive update + smooth → new warp
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "cfireants/registration.h"
@@ -70,6 +73,7 @@ int syn_register(const image_t *fixed, const image_t *moving,
                  const float init_affine_44[4][4],
                  syn_opts_t opts, syn_result_t *result) {
     memset(result, 0, sizeof(syn_result_t));
+    if (image_check_planes(fixed, moving, 1, "syn_register") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];
@@ -120,7 +124,7 @@ int syn_register(const image_t *fixed, const image_t *moving,
         int dD = (scale > 1) ? fD/scale : fD;
         int dH = (scale > 1) ? fH/scale : fH;
         int dW = (scale > 1) ? fW/scale : fW;
-        if (dD < 8) dD = 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
+        if (dD < 8) dD = (fD == 1) ? 1 : 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
         if (scale == 1) { dD = fD; dH = fH; dW = fW; }
 
         /* SyN: moving is NOT downsampled — it stays at full resolution.

@@ -39,7 +39,7 @@ longer cares about the working directory.
 ```
 src/main.c             CLI tool (cfireants_reg, ANTs-style arguments)
 src/registration/      Moments, rigid, affine, greedy, syn (CPU implementations)
-src/                   Core: tensor, nifti_io, image, interpolator, losses, utils, threading
+src/                   Core: tensor, nifti_io, image, plane, interpolator, losses, utils, threading
 include/cfireants/     Public headers (incl. threading.h)
 backend/cuda/          CUDA kernels + registration loops
   cuda_common.cu       Shared helpers (vec_add, vec_scale, permute, max_l2_norm, make_gpu_gauss)
@@ -119,6 +119,8 @@ The fused CC backward (`fused_cc.cu`, `losses.c:cpu_fused_cc_loss`, WebGPU/Metal
 - **Metal dispatches must be padded to whole threadgroups.** `dispatchThreads` leaves the final group partial, while every reduction kernel reads all 256 shared-memory slots.
 
 - **naga shader restrictions.** wgpu's Metal shader compiler rejects variable indexing of `array<T, N>`. Workaround: use `vec3/vec4` or `if/else` chains.
+
+- **Single planes are D = 1, not a second tensor layout.** `image_load()` always returns `[1,1,D,H,W]`; `meta.dims` is 2 for a plane. The third axis of `px2phy` is then the unit normal and `torch2px[2][2]` is 0.5, so the matrices stay invertible in any orientation. Anything that works along D has to leave a plane alone: the box filter uses a one-voxel window there (dividing by `ks` for absent neighbors shrinks the local means), `kv` is `ks²`, the blurs skip the axis, and the 8-voxel floor of the pyramid does not apply. `plane_rigid_register()` stops a rigid fit from tilting the plane to imitate a shrink, and `image_plane_align_affine()` fixes the part of an affine that a plane cannot determine. CUDA and Metal refuse planes through `image_check_planes()`; stacks of 2 to 7 planes are untouched.
 
 - **Skullstrip output.** When `--skullstrip` is used, `-o` is the skull-stripped output. Uses `image_skullstrip_save()` which re-loads the original NIfTI at native datatype.
 

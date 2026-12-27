@@ -14,6 +14,9 @@
  *   7. dL/ddisplacement = dL/dsampling_grid (identity since grid = base + disp)
  *   8. Smooth gradient (Gaussian blur)
  *   9. Adam update on displacement
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "cfireants/registration.h"
@@ -49,6 +52,7 @@ int greedy_register(const image_t *fixed, const image_t *moving,
                     const float init_affine_44[4][4],
                     greedy_opts_t opts, greedy_result_t *result) {
     if (greedy_result_init(result) != 0) return -1;
+    if (image_check_planes(fixed, moving, 1, "greedy_register") != 0) return -1;
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];
 
@@ -75,7 +79,7 @@ int greedy_register(const image_t *fixed, const image_t *moving,
         int dD = (scale > 1) ? fD / scale : fD;
         int dH = (scale > 1) ? fH / scale : fH;
         int dW = (scale > 1) ? fW / scale : fW;
-        if (dD < 8) dD = 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
+        if (dD < 8) dD = (fD == 1) ? 1 : 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
         if (scale == 1) { dD = fD; dH = fH; dW = fW; }
 
         int mdD, mdH, mdW;

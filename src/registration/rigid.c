@@ -6,6 +6,9 @@
  *
  * Forward:  quat → R → A = p2t @ [sR*moment|t] @ t2p → grid → moved → loss
  * Backward: dL/dmoved → dL/dgrid → dL/dA → dL/dquat, dL/dtransl
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "cfireants/registration.h"
@@ -322,13 +325,9 @@ static float rigid_step(rigid_state_t *s,
     return loss;
 }
 
-/* ------------------------------------------------------------------ */
-/* Public API                                                          */
-/* ------------------------------------------------------------------ */
-
-int rigid_register(const image_t *fixed, const image_t *moving,
-                   const moments_result_t *moments_init,
-                   rigid_opts_t opts, rigid_result_t *result) {
+static int rigid_optimize(const image_t *fixed, const image_t *moving,
+                          const moments_result_t *moments_init,
+                          rigid_opts_t opts, rigid_result_t *result) {
     memset(result, 0, sizeof(rigid_result_t));
 
     /* Initialize state */
@@ -380,7 +379,7 @@ int rigid_register(const image_t *fixed, const image_t *moving,
         int dD = (scale > 1) ? fD/scale : fD;
         int dH = (scale > 1) ? fH/scale : fH;
         int dW = (scale > 1) ? fW/scale : fW;
-        if (dD < 8) dD = 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
+        if (dD < 8) dD = (fD == 1) ? 1 : 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
         if (scale == 1) { dD = fD; dH = fH; dW = fW; }
 
         int mdD, mdH, mdW;
@@ -471,4 +470,20 @@ int rigid_register(const image_t *fixed, const image_t *moving,
     tensor_free(&moved);
 
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+
+int rigid_register(const image_t *fixed, const image_t *moving,
+                   const moments_result_t *moments_init,
+                   rigid_opts_t opts, rigid_result_t *result) {
+    if (image_check_planes(fixed, moving, 1, "rigid_register") != 0) {
+        memset(result, 0, sizeof(rigid_result_t));
+        return -1;
+    }
+    if (image_is_plane(fixed))
+        return plane_rigid_register(rigid_optimize, fixed, moving, moments_init, opts, result);
+    return rigid_optimize(fixed, moving, moments_init, opts, result);
 }

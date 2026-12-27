@@ -8,6 +8,9 @@
  * The backward pass is simpler than rigid since dL/d(affine_param) =
  * dL/d(combined_affine) propagated through the p2t/t2p chain, without
  * the quaternion Jacobian.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "cfireants/registration.h"
@@ -189,6 +192,7 @@ int affine_register(const image_t *fixed, const image_t *moving,
                     const float init_rigid_34[3][4],
                     affine_opts_t opts, affine_result_t *result) {
     memset(result, 0, sizeof(affine_result_t));
+    if (image_check_planes(fixed, moving, 1, "affine_register") != 0) return -1;
 
     affine_state_t state;
     memset(&state, 0, sizeof(state));
@@ -224,7 +228,7 @@ int affine_register(const image_t *fixed, const image_t *moving,
         int dD = (scale > 1) ? fD/scale : fD;
         int dH = (scale > 1) ? fH/scale : fH;
         int dW = (scale > 1) ? fW/scale : fW;
-        if (dD < 8) dD = 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
+        if (dD < 8) dD = (fD == 1) ? 1 : 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
         if (scale == 1) { dD = fD; dH = fH; dW = fW; }
 
         int mdD, mdH, mdW;
@@ -295,6 +299,7 @@ int affine_register(const image_t *fixed, const image_t *moving,
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 4; j++)
             result->affine_mat[i][j] = phys44[i][j];
+    image_plane_align_affine(fixed, moving, result->affine_mat);
 
     /* Evaluate NCC */
     tensor_t moved;

@@ -1,5 +1,8 @@
 /*
  * utils.c - Gaussian blur, Adam optimizer, trilinear resize (CPU)
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "cfireants/utils.h"
@@ -141,7 +144,8 @@ int cpu_gaussian_blur_3d(const tensor_t *input, tensor_t *output,
             float *dst = out + (b * C + c) * spatial;
 
             /* Separable: D -> tmp, H -> dst, W -> tmp, copy back */
-            conv1d_axis(src, tmp, D, H, W, kernel, klen, 0);
+            if (D == 1) memcpy(tmp, src, spatial * sizeof(float));
+            else conv1d_axis(src, tmp, D, H, W, kernel, klen, 0);
             conv1d_axis(tmp, dst, D, H, W, kernel, klen, 1);
             conv1d_axis(dst, tmp, D, H, W, kernel, klen, 2);
             memcpy(dst, tmp, spatial * sizeof(float));
@@ -166,6 +170,7 @@ void cpu_blur_volume(float *data, int D, int H, int W,
 
     for (int axis = 0; axis < 3; axis++) {
         if (sigmas[axis] <= 0) continue;
+        if (axis == 0 && D == 1) continue;   /* a single plane has no depth to blur */
         float *kernel = NULL;
         int klen = 0;
         make_gaussian_kernel(sigmas[axis], truncated, &kernel, &klen);
@@ -417,7 +422,8 @@ void cpu_blur_disp_dhw3(float *data, int D, int H, int W, float sigma) {
     float *kern = NULL; int klen = 0;
     make_gaussian_kernel(sigma, 2.0f, &kern, &klen);
     blur_disp_context_t c = {data, kern, scratch, D, H, W, klen, 0};
-    cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
+    if (D == 1) memcpy(scratch, data, n3 * sizeof(float));   /* no depth to smooth */
+    else cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
     c.in = scratch; c.out = data; c.axis = 1;
     cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
     c.in = data; c.out = scratch; c.axis = 2;

@@ -10,6 +10,9 @@
  *     --transform SyN[0.1,0.5,1.0] --metric CC[5] --convergence [200x100x50,1e-6,10] \
  *     --shrink-factors 4x2x1 --smoothing-sigmas 2x1x0 \
  *     -o output.nii.gz
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #define CFIREANTS_VERSION "0.1.20260909"
@@ -550,6 +553,20 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Failed to load moving image: %s\n", cfg.moving_path); goto cleanup;
     }
 
+    /* Before any work: one plane against a volume, or a backend without planes */
+    if (image_check_planes(&fixed, &moving,
+                           cfg.backend == BACKEND_CPU || cfg.backend == BACKEND_WEBGPU,
+                           "cfireants_reg") != 0)
+        goto cleanup;
+    if (image_is_plane(&fixed) && !cfg.initial_moving_transform && !cfg.init_affine_path) {
+        double nf[3], nm[3];
+        if (image_plane_normals(&fixed, &moving, nf, nm) < 0.5) {
+            fprintf(stderr, "The two planes face different directions in space; "
+                    "use --moments or --init-affine\n");
+            goto cleanup;
+        }
+    }
+
     int fD = fixed.data.shape[2], fH = fixed.data.shape[3], fW = fixed.data.shape[4];
     if (cfireants_verbose >= 1) {
         fprintf(stderr, "Fixed:  %s [%d x %d x %d]\n", cfg.fixed_path, fD, fH, fW);
@@ -582,7 +599,7 @@ int main(int argc, char **argv) {
         moments_opts_t mopts = moments_opts_default();
         mopts.try_identity = cfg.try_identity;
         mopts.orientation = cfg.orientation;
-        moments_register(&fixed, &moving, mopts, &mom);
+        if (moments_register(&fixed, &moving, mopts, &mom) != 0) goto cleanup;
         if (cfireants_verbose >= 1)
             fprintf(stderr, "Moments: %.1fs (NCC %.4f)\n", get_time() - t0, mom.ncc_loss);
     }
@@ -617,6 +634,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Loaded initial affine from %s\n", cfg.init_affine_path);
     }
 
+    if (image_is_plane(&fixed)) {   /* two planes at different depths are one plane */
+        image_plane_align_affine(&fixed, &moving, affine_mat);
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 4; j++) affine_44[i][j] = affine_mat[i][j];
+    }
 
     for (int si = 0; si < cfg.n_stages; si++) {
         stage_config_t *s = &cfg.stages[si];
@@ -812,6 +834,9 @@ int main(int argc, char **argv) {
         if (image_load(&mask_img, cfg.skullstrip_mask, DEVICE_CPU) != 0) {
             fprintf(stderr, "Failed to load mask: %s\n", cfg.skullstrip_mask);
             goto cleanup;
+        }
+        if (image_check_planes(&fixed, &mask_img, 1, "--skullstrip") != 0) {
+            image_free(&mask_img); goto cleanup;
         }
         mat44d pd2, tm2, cb2;
         for (int i = 0; i < 4; i++)

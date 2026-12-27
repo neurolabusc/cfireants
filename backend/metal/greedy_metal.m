@@ -15,6 +15,9 @@
  *   7. Normalize by max_l2_norm, scale by -lr * half_resolution
  *   8. Compositive update: warp_new = scaled_dir + interp(warp, identity + scaled_dir)
  *   9. Blur warp field (regularization)
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - refuse single planes
  */
 
 #import <Foundation/Foundation.h>
@@ -106,6 +109,7 @@ int greedy_register_metal(const image_t *fixed, const image_t *moving,
 
     metal_clear_fatal_error();
     if (greedy_result_init(result) != 0) return -1;
+    if (image_check_planes(fixed, moving, 0, "greedy_register_metal") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];

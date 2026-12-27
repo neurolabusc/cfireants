@@ -6,6 +6,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - add wgpu_resize_warp()
+ *   - single planes (nz = 1)
  */
 
 #include "webgpu_kernels.h"
@@ -328,7 +329,8 @@ static void box_filter_3d(WGPUBuffer in_buf, WGPUBuffer out_buf,
         WGPUBuffer src = (axis == 0) ? in_buf : (axis == 1) ? tmp_buf : out_buf;
         WGPUBuffer dst = (axis == 0) ? tmp_buf : (axis == 1) ? out_buf : tmp_buf;
 
-        box_p_t p = { D, H, W, ks, axis, 0, 0, 0 };
+        /* A single plane has a ks x ks window (see separable_box_filter_3d) */
+        box_p_t p = { D, H, W, (axis == 0 && D == 1) ? 1 : ks, axis, 0, 0, 0 };
         WGPUBuffer pb = make_params(&p, sizeof(p));
 
         WGPUComputePipeline pl = wgpu_get_pipeline(
@@ -387,7 +389,7 @@ static int fcc_dispatch_packed_box(WGPUBuffer input, WGPUBuffer output,
         uint32_t D, H, W, ks, axis, channels, _p0, _p1;
     } params_t;
     params_t p = { (uint32_t)D, (uint32_t)H, (uint32_t)W,
-                   (uint32_t)ks, (uint32_t)axis, 5, 0, 0 };
+                   (axis == 0 && D == 1) ? 1u : (uint32_t)ks, (uint32_t)axis, 5, 0, 0 };
     WGPUBuffer pb = make_params(&p, sizeof(p));
     WGPUComputePipeline pl =
         wgpu_get_pipeline("fcc_box_packed", wgsl, "box_filter_packed");
@@ -428,6 +430,7 @@ void wgpu_fused_cc_loss(
     const size_t size = (size_t)n * sizeof(float);
     const size_t workspace_size = 5 * size;
     const uint32_t groups = wgpu_div_ceil(n, 256);
+    const uint32_t kernel_volume = (uint32_t)(ks * ks * (D == 1 ? 1 : ks));
     const int caller_batching = g_wgpu.batch_active;
 
     if (!caller_batching) wgpu_begin_batch();
@@ -475,7 +478,7 @@ void wgpu_fused_cc_loss(
             uint32_t n, kernel_volume;
             float nr, dr;
         } params_t;
-        params_t p = { n, (uint32_t)(ks * ks * ks), 1e-5f, 1e-5f };
+        params_t p = { n, kernel_volume, 1e-5f, 1e-5f };
         WGPUBuffer pb = make_params(&p, sizeof(p));
         WGPUComputePipeline pl = wgpu_get_pipeline("fcc_fwd", wgsl, "fcc_fwd");
         if (pl) {
@@ -527,7 +530,7 @@ void wgpu_fused_cc_loss(
                 uint32_t compute_grad_target, _p0, _p1;
             } params_t;
             params_t p = {
-                n, (uint32_t)(ks * ks * ks), 1e-5f, 1e-5f,
+                n, kernel_volume, 1e-5f, 1e-5f,
                 -1.0f / (float)n, grad_target ? 1u : 0u, 0, 0,
             };
             WGPUBuffer pb = make_params(&p, sizeof(p));
@@ -1199,7 +1202,8 @@ static void wgpu_blur_volume_gpu(WGPUBuffer data, WGPUBuffer scratch,
 
     typedef struct { uint32_t D, H, W, klen, axis, _p0, _p1, _p2; } blur_p_t;
 
-    float sigmas[3] = { sigma_d, sigma_h, sigma_w };
+    /* Sigma 0 builds a one-tap kernel: a single plane has no depth to blur */
+    float sigmas[3] = { D == 1 ? 0.0f : sigma_d, sigma_h, sigma_w };
 
     for (int axis = 0; axis < 3; axis++) {
         int klen;
