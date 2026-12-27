@@ -273,6 +273,6 @@ See [validate/README.md](validate/README.md) for expected NCC values, timing, an
 
 ## License
 
-FireANTs License version 1.0 — see [`LICENSE`](LICENSE). This is a derivative work: no
-FireANTs source is carried over, and it is not endorsed by the FireANTs authors. If you
+Apache License 2.0 — see [`LICENSE`](LICENSE), as FireANTs itself since September 13, 2026.
+This is a derivative work: no FireANTs source is carried over, and it is not endorsed by the FireANTs authors. If you
 publish work using it, cite the FireANTs paper.
