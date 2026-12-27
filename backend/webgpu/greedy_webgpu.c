@@ -5,6 +5,9 @@
  *   grid_sample, CC loss, backward, Adam moments/direction,
  *   compositive update, blur — all via WGSL compute shaders.
  * Only scalar loss and Gaussian kernel come to CPU.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - apply the warp when the last shrink factor is not 1
  */
 
 #include "webgpu_context.h"
@@ -120,36 +123,12 @@ int greedy_register_webgpu(const image_t *fixed, const image_t *moving,
             wgpu_tensor_fill_buf(d_warp, 0.0f, (int)n3);
         } else if(prev_dD!=dD||prev_dH!=dH||prev_dW!=dW) {
             /* Resize warp via trilinear interpolation (matching CUDA) */
-            long prev_sp=(long)prev_dD*prev_dH*prev_dW;
-            size_t prev_n3_sz=(size_t)prev_sp*3*sizeof(float);
-            size_t new_n3_sz=(size_t)n3*sizeof(float);
-            float *h_old=(float*)malloc(prev_n3_sz);
-            float *h_3dhw=(float*)malloc(prev_n3_sz);
-            float *h_3dhw_new=(float*)malloc(new_n3_sz);
-            float *h_new=(float*)malloc(new_n3_sz);
-            if (!h_old || !h_3dhw || !h_3dhw_new || !h_new) {
-                free(h_old);free(h_3dhw);free(h_3dhw_new);free(h_new);
-                return greedy_webgpu_abort(result, "warp-resize host allocation failed");
-            }
-
-            wgpu_read_buffer(d_warp,0,h_old,prev_n3_sz);
-            /* Permute [D,H,W,3] → [3,D,H,W] */
-            for(long i=0;i<prev_sp;i++) for(int c=0;c<3;c++) h_3dhw[c*prev_sp+i]=h_old[i*3+c];
-            WGPUBuffer b_src=wgpu_create_buffer_init(h_3dhw,prev_n3_sz,u,"wr_src");
-            WGPUBuffer b_dst=wgpu_create_buffer(new_n3_sz,u,"wr_dst");
-            if (wgpu_had_fatal_error()) {
-                free(h_old);free(h_3dhw);free(h_3dhw_new);free(h_new);
-                return greedy_webgpu_abort(result, "warp-resize GPU allocation failed");
-            }
-            wgpu_trilinear_resize(b_src,b_dst,1,3,prev_dD,prev_dH,prev_dW,dD,dH,dW,1);
-            wgpu_read_buffer(b_dst,0,h_3dhw_new,new_n3_sz);
-            wgpu_release_buffer(b_src);wgpu_release_buffer(b_dst);
-            /* Permute [3,D,H,W] → [D,H,W,3] */
-            for(long i=0;i<sp;i++) for(int c=0;c<3;c++) h_new[i*3+c]=h_3dhw_new[c*sp+i];
+            WGPUBuffer d_new=wgpu_resize_warp(d_warp,prev_dD,prev_dH,prev_dW,dD,dH,dW);
+            if (!d_new)
+                return greedy_webgpu_abort(result, "warp resize failed");
             wgpu_release_buffer(d_warp);
-            d_warp=wgpu_create_buffer(n3*4,u,"warp");wgpu_write_buffer(d_warp,0,h_new,new_n3_sz);
+            d_warp=d_new;
 
-            free(h_old);free(h_3dhw);free(h_3dhw_new);free(h_new);
             if(d_ea){wgpu_release_buffer(d_ea);wgpu_release_buffer(d_eas);d_ea=NULL;}
             step_t=0;
         }
@@ -257,8 +236,18 @@ int greedy_register_webgpu(const image_t *fixed, const image_t *moving,
 
         wgpu_copy_buffer(d_base, d_sg, n3 * 4);
 
-        if(d_warp && prev_dD==fD && prev_dH==fH && prev_dW==fW)
-            wgpu_tensor_add_buf(d_sg, d_warp, (int)n3);
+        /* The warp lives on the last level's grid, which is the full grid only
+         * when the last shrink factor is 1. Resize it otherwise, as the CPU
+         * does; skipping it here returned the affine-only image. */
+        if(d_warp) {
+            WGPUBuffer d_full=d_warp;
+            if(prev_dD!=fD || prev_dH!=fH || prev_dW!=fW)
+                d_full=wgpu_resize_warp(d_warp,prev_dD,prev_dH,prev_dW,fD,fH,fW);
+            if (!d_full)
+                return greedy_webgpu_abort(result, "full-resolution warp resize failed");
+            wgpu_tensor_add_buf(d_sg, d_full, (int)n3);
+            if(d_full!=d_warp) wgpu_release_buffer(d_full);
+        }
 
         wgpu_grid_sample_3d_fwd(d_mf, d_sg, d_mov, 1,1,mD,mH,mW,fD,fH,fW);
         wgpu_cc_loss_3d_raw(d_mov, d_ff, NULL, fD,fH,fW, 9,

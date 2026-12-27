@@ -3,6 +3,9 @@
  *
  * All per-iteration operations stay on GPU. Only scalar loss transferred.
  * Warp inversion for evaluation uses CPU fallback.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - apply the warp when the last shrink factor is not 1
  */
 
 #include "webgpu_context.h"
@@ -160,55 +163,13 @@ int syn_register_webgpu(const image_t *fixed, const image_t *moving,
             wgpu_tensor_fill_buf(d_fw,0,(int)n3);
             wgpu_tensor_fill_buf(d_rv,0,(int)n3);
         } else if(prev_dD!=dD||prev_dH!=dH||prev_dW!=dW){
-            /* Resize warps: permute [D,H,W,3]→[3,D,H,W], trilinear resize, permute back */
-            long prev_sp=(long)prev_dD*prev_dH*prev_dW;
-            size_t prev_n3_sz=(size_t)prev_sp*3*sizeof(float);
-            size_t new_n3_sz=(size_t)n3*sizeof(float);
-            float *h_old=(float*)malloc(prev_n3_sz);
-            float *h_3dhw=(float*)malloc(prev_n3_sz);
-            float *h_3dhw_new=(float*)malloc(new_n3_sz);
-            float *h_new=(float*)malloc(new_n3_sz);
-            if(!h_old||!h_3dhw||!h_3dhw_new||!h_new){
-                free(h_old);free(h_3dhw);free(h_3dhw_new);free(h_new);
-                return syn_webgpu_abort(result,"warp-resize host allocation failed");
-            }
+            WGPUBuffer d_nf=wgpu_resize_warp(d_fw,prev_dD,prev_dH,prev_dW,dD,dH,dW);
+            WGPUBuffer d_nr=wgpu_resize_warp(d_rv,prev_dD,prev_dH,prev_dW,dD,dH,dW);
+            if(!d_nf||!d_nr)
+                return syn_webgpu_abort(result,"warp resize failed");
+            wgpu_release_buffer(d_fw);wgpu_release_buffer(d_rv);
+            d_fw=d_nf;d_rv=d_nr;
 
-            /* Resize fwd warp */
-            wgpu_read_buffer(d_fw,0,h_old,prev_n3_sz);
-            /* Permute [D,H,W,3] → [3,D,H,W] */
-            for(long i=0;i<prev_sp;i++) for(int c=0;c<3;c++) h_3dhw[c*prev_sp+i]=h_old[i*3+c];
-            /* Upload permuted, resize via GPU trilinear, download */
-            WGPUBuffer b_src=wgpu_create_buffer_init(h_3dhw,prev_n3_sz,u,"wr_src");
-            WGPUBuffer b_dst=wgpu_create_buffer(new_n3_sz,u,"wr_dst");
-            if(!b_src||!b_dst){
-                free(h_old);free(h_3dhw);free(h_3dhw_new);free(h_new);
-                return syn_webgpu_abort(result,"warp-resize GPU allocation failed");
-            }
-            wgpu_trilinear_resize(b_src,b_dst,1,3,prev_dD,prev_dH,prev_dW,dD,dH,dW,1);
-            wgpu_read_buffer(b_dst,0,h_3dhw_new,new_n3_sz);
-            wgpu_release_buffer(b_src);wgpu_release_buffer(b_dst);
-            /* Permute [3,D,H,W] → [D,H,W,3] */
-            for(long i=0;i<sp;i++) for(int c=0;c<3;c++) h_new[i*3+c]=h_3dhw_new[c*sp+i];
-            wgpu_release_buffer(d_fw);
-            d_fw=wgpu_create_buffer(n3*4,u,"fw");wgpu_write_buffer(d_fw,0,h_new,new_n3_sz);
-
-            /* Resize rev warp */
-            wgpu_read_buffer(d_rv,0,h_old,prev_n3_sz);
-            for(long i=0;i<prev_sp;i++) for(int c=0;c<3;c++) h_3dhw[c*prev_sp+i]=h_old[i*3+c];
-            b_src=wgpu_create_buffer_init(h_3dhw,prev_n3_sz,u,"wr_src");
-            b_dst=wgpu_create_buffer(new_n3_sz,u,"wr_dst");
-            if(!b_src||!b_dst){
-                free(h_old);free(h_3dhw);free(h_3dhw_new);free(h_new);
-                return syn_webgpu_abort(result,"reverse-warp resize allocation failed");
-            }
-            wgpu_trilinear_resize(b_src,b_dst,1,3,prev_dD,prev_dH,prev_dW,dD,dH,dW,1);
-            wgpu_read_buffer(b_dst,0,h_3dhw_new,new_n3_sz);
-            wgpu_release_buffer(b_src);wgpu_release_buffer(b_dst);
-            for(long i=0;i<sp;i++) for(int c=0;c<3;c++) h_new[i*3+c]=h_3dhw_new[c*sp+i];
-            wgpu_release_buffer(d_rv);
-            d_rv=wgpu_create_buffer(n3*4,u,"rv");wgpu_write_buffer(d_rv,0,h_new,new_n3_sz);
-
-            free(h_old);free(h_3dhw);free(h_3dhw_new);free(h_new);
             if(d_fea){wgpu_release_buffer(d_fea);wgpu_release_buffer(d_fev);wgpu_release_buffer(d_rea);wgpu_release_buffer(d_rev);d_fea=NULL;}
             fwd_step=0; rev_step=0;
         }
@@ -322,9 +283,22 @@ int syn_register_webgpu(const image_t *fixed, const image_t *moving,
             free(h_fw);free(h_rv2);
             return syn_webgpu_abort(result,"warp output allocation failed");
         }
-        if(d_fw && prev_dD==fD && prev_dH==fH && prev_dW==fW){
-            wgpu_read_buffer(d_fw,0,h_fw,n3*4);
-            wgpu_read_buffer(d_rv,0,h_rv2,n3*4);
+        if(d_fw){
+            /* Bring both warps to the full grid when the last shrink factor is
+             * not 1. They used to be replaced by zeros in that case. */
+            WGPUBuffer d_f=d_fw,d_r=d_rv;
+            if(prev_dD!=fD||prev_dH!=fH||prev_dW!=fW){
+                d_f=wgpu_resize_warp(d_fw,prev_dD,prev_dH,prev_dW,fD,fH,fW);
+                d_r=wgpu_resize_warp(d_rv,prev_dD,prev_dH,prev_dW,fD,fH,fW);
+            }
+            if(!d_f||!d_r){
+                free(h_fw);free(h_rv2);
+                return syn_webgpu_abort(result,"full-resolution warp resize failed");
+            }
+            wgpu_read_buffer(d_f,0,h_fw,n3*4);
+            wgpu_read_buffer(d_r,0,h_rv2,n3*4);
+            if(d_f!=d_fw)wgpu_release_buffer(d_f);
+            if(d_r!=d_rv)wgpu_release_buffer(d_r);
         } else { memset(h_fw,0,n3*4); memset(h_rv2,0,n3*4); }
 
         int disp_shape[5]={1,fD,fH,fW,3};

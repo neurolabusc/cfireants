@@ -19,6 +19,9 @@
  *         - Compose: warp_new = adam_dir + grid_sample(warp, identity + adam_dir)
  *         - Smooth: warp_new = blur(warp_new)
  *         - warp = warp_new
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - apply the warp when the last shrink factor is not 1
  */
 
 #include <cuda_runtime.h>
@@ -327,11 +330,24 @@ int greedy_register_gpu(const image_t *fixed, const image_t *moving,
         cudaMalloc(&d_base, n3*sizeof(float));
         cuda_affine_grid_3d(d_aff, d_base, 1, fD, fH, fW);
 
-        /* If warp exists and matches full res, use it; otherwise identity */
+        /* Affine grid plus warp */
         cudaMalloc(&d_sg, n3*sizeof(float));
         if (d_warp && prev_dD == fD && prev_dH == fH && prev_dW == fW) {
             int blocks = (n3 + BLK - 1) / BLK;
             cuda_vec_add(d_sg, d_base, d_warp, n3);
+        } else if (d_warp) {
+            /* Last shrink factor was not 1: bring the warp to the full grid
+             * first. Skipping it here returned the affine-only image. */
+            int ps = prev_dD * prev_dH * prev_dW;
+            float *d_t1, *d_t2, *d_full;
+            cudaMalloc(&d_t1, (long)ps * 3 * sizeof(float));
+            cudaMalloc(&d_t2, n3 * sizeof(float));
+            cudaMalloc(&d_full, n3 * sizeof(float));
+            cuda_permute_dhw3_to_3dhw(d_warp, d_t1, ps);
+            cuda_trilinear_resize(d_t1, d_t2, 1, 3, prev_dD, prev_dH, prev_dW, fD, fH, fW, 1);
+            cuda_permute_3dhw_to_dhw3(d_t2, d_full, fSpatial);
+            cuda_vec_add(d_sg, d_base, d_full, n3);
+            cudaFree(d_t1); cudaFree(d_t2); cudaFree(d_full);
         } else {
             cudaMemcpy(d_sg, d_base, n3*sizeof(float), cudaMemcpyDeviceToDevice);
         }

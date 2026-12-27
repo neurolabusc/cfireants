@@ -27,8 +27,8 @@ the target machine) and a 14.0 deployment target, then asserts the linked binary
 has no dependency outside `/usr/lib` and `/System`. See README.md.
 
 Tests must run from repo root (dataset paths); `ctest --test-dir build` does this for you
-(six tests: `test_phase2..6`, `test_backend_parity`; the parity test returns 77 = skip when
-no GPU initialises). `make macos-release` and `.github/workflows/release-npm.yml` are the
+(seven tests: `test_phase2..6`, `test_synthetic`, `test_backend_parity`; the parity test
+returns 77 = skip when no GPU initialises, `test_synthetic` skips only its GPU parts). `make macos-release` and `.github/workflows/release-npm.yml` are the
 two release paths: the `.pkg` is built locally because it needs signing certificates, the
 npm tarball is attached to a GitHub release by CI on any `v*` tag. WebGPU needs wgpu-native v27+ in
 `third_party/wgpu/`; its shaders are compiled into the binary, so the binary itself no
@@ -321,6 +321,8 @@ Ordered by how much damage they can do.
 
 - **`moving_pyramid_size()` is not applied in CUDA.** Sites: `linear_gpu.cu` (two), `greedy_gpu.cu` (one). Metal was adopted once the FFT crop was bounds-checked; CUDA is unverifiable on this machine (no toolkit), so it was left alone. The change is mechanical and identical to the Metal one. SyN is correctly exempt everywhere.
 
+- **Metal Greedy drops the warp when the last shrink factor is not 1.** The evaluation block in `greedy_metal.m` adds the warp only when its grid equals the full grid, so a schedule ending at 2 returns the affine-only image. Every other path resizes the warp first (`wgpu_resize_warp()` in WebGPU Greedy and SyN, the resize blocks in CUDA, Metal SyN and the CPU). The Metal fix is the block already in `syn_metal.m`; it was left alone because it could not be run here. `test_synthetic` skips this one case on Metal.
+
 - **CUDA greedy does not export `greedy_result_t.disp`.** CPU, Metal and WebGPU return an owned displacement field at the last-scale grid (parity test: displacement correlation 0.99998 Metal, 1.00000 WebGPU); CUDA still returns the canonical empty tensor. Every entry point calls `greedy_result_init()` first; use `greedy_result_has_displacement()` before reading, and `tensor_free()` is safe on the empty result.
 
 - **Metal regular CC still churns small buffers.** The 11 volume-sized per-call buffers are gone (per-scale `metal_cc_workspace_t`), but `metal_box_filter_axis` still allocates, registers, syncs and unregisters a tiny kernel buffer per axis: 24 small buffers and 24 `metal_sync`s per regular-CC call. Hoist the kernel into the workspace.
@@ -334,3 +336,5 @@ Ordered by how much damage they can do.
 - WebGPU: `js/src/run.ts` `factories` cache retains a rejected import promise forever; `smoke-webgpu.mjs` relies on puppeteer's default 180 s `protocolTimeout`, shorter than its own 300 s budget
 - Pipeline caches store string literal pointers — names must be static/literal
 - Code duplication: alloc/free helpers 4x across Metal files, dataset_t in tests
+
+<!-- Modified from upstream cfireants, 2026-12: see the git log of this file. -->

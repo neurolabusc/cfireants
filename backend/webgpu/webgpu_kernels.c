@@ -3,6 +3,9 @@
  *
  * Each function creates a bind group, dispatches a WGSL compute shader,
  * and synchronously waits for completion. Mirrors the CUDA kernel wrappers.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - add wgpu_resize_warp()
  */
 
 #include "webgpu_kernels.h"
@@ -185,6 +188,41 @@ void wgpu_trilinear_resize(
     wgpu_dispatch(pl, bg, wx, wy, 1); }
     wgpu_release_bind_group(bg);
     wgpu_release_buffer(pb);
+}
+
+WGPUBuffer wgpu_resize_warp(WGPUBuffer warp, int iD, int iH, int iW,
+                            int oD, int oH, int oW) {
+    long isp = (long)iD * iH * iW, osp = (long)oD * oH * oW;
+    size_t ibytes = (size_t)isp * 3 * sizeof(float);
+    size_t obytes = (size_t)osp * 3 * sizeof(float);
+    WGPUBufferUsage u = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer b_src = NULL, b_dst = NULL, out = NULL;
+    float *in3 = (float *)malloc(ibytes), *in_c = (float *)malloc(ibytes);
+    float *out_c = (float *)malloc(obytes), *out3 = (float *)malloc(obytes);
+    if (!in3 || !in_c || !out_c || !out3) {
+        fprintf(stderr, "wgpu_resize_warp: host allocation failed\n");
+        goto done;
+    }
+
+    /* The resize shader wants [3,D,H,W]; the field is [D,H,W,3]. */
+    wgpu_read_buffer(warp, 0, in3, ibytes);
+    for (long i = 0; i < isp; i++)
+        for (int c = 0; c < 3; c++) in_c[c * isp + i] = in3[i * 3 + c];
+    b_src = wgpu_create_buffer_init(in_c, ibytes, u, "wr_src");
+    b_dst = wgpu_create_buffer(obytes, u, "wr_dst");
+    if (!b_src || !b_dst || wgpu_had_fatal_error()) goto done;
+    wgpu_trilinear_resize(b_src, b_dst, 1, 3, iD, iH, iW, oD, oH, oW, 1);
+    wgpu_read_buffer(b_dst, 0, out_c, obytes);
+    for (long i = 0; i < osp; i++)
+        for (int c = 0; c < 3; c++) out3[i * 3 + c] = out_c[c * osp + i];
+    out = wgpu_create_buffer(obytes, u, "warp");
+    if (out) wgpu_write_buffer(out, 0, out3, obytes);
+
+done:
+    if (b_src) wgpu_release_buffer(b_src);
+    if (b_dst) wgpu_release_buffer(b_dst);
+    free(in3); free(in_c); free(out_c); free(out3);
+    return out;
 }
 
 /* ================================================================== */
