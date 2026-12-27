@@ -122,6 +122,8 @@ The fused CC backward (`fused_cc.cu`, `losses.c:cpu_fused_cc_loss`, WebGPU/Metal
 
 - **Single planes are D = 1, not a second tensor layout.** `image_load()` always returns `[1,1,D,H,W]`; `meta.dims` is 2 for a plane. The third axis of `px2phy` is then the unit normal and `torch2px[2][2]` is 0.5, so the matrices stay invertible in any orientation. Anything that works along D has to leave a plane alone: the box filter uses a one-voxel window there (dividing by `ks` for absent neighbors shrinks the local means), `kv` is `ks²`, the blurs skip the axis, and the 8-voxel floor of the pyramid does not apply. `plane_rigid_register()` stops a rigid fit from tilting the plane to imitate a shrink, and `image_plane_align_affine()` fixes the part of an affine that a plane cannot determine. CUDA and Metal refuse planes through `image_check_planes()`; stacks of 2 to 7 planes are untouched.
 
+- **The saved transform is not the internal warp.** Internally the sampling grid is `affine_grid + disp`, with `disp` in the *moving* image's normalized coordinates and added *after* the affine. `transform_disp_to_mm()` converts it to the ITK/ANTs convention, `moving = A(x + u(x))` in LPS mm, so `u = A⁻¹ · torch2phy_moving · disp` (linear parts). For SyN the internal warp is not `fwd_disp` but `fwd` composed with `inverse(rev)`; `syn_total_disp()` rebuilds it on the CPU from the two exported fields for every backend. The file has intent `VECTOR`: ITK reads `DISPVECT` as RAS and flips x and y.
+
 - **Skullstrip output.** When `--skullstrip` is used, `-o` is the skull-stripped output. Uses `image_skullstrip_save()` which re-loads the original NIfTI at native datatype.
 
 - **Verbosity.** Global `cfireants_verbose` (0=silent, 1=summary, 2=debug). Default 0 for CLI, 2 for test programs. Check before fprintf in registration code.
@@ -325,7 +327,7 @@ Ordered by how much damage they can do.
 
 - **Metal Greedy drops the warp when the last shrink factor is not 1.** The evaluation block in `greedy_metal.m` adds the warp only when its grid equals the full grid, so a schedule ending at 2 returns the affine-only image. Every other path resizes the warp first (`wgpu_resize_warp()` in WebGPU Greedy and SyN, the resize blocks in CUDA, Metal SyN and the CPU). The Metal fix is the block already in `syn_metal.m`; it was left alone because it could not be run here. `test_synthetic` skips this one case on Metal.
 
-- **CUDA greedy does not export `greedy_result_t.disp`.** CPU, Metal and WebGPU return an owned displacement field at the last-scale grid (parity test: displacement correlation 0.99998 Metal, 1.00000 WebGPU); CUDA still returns the canonical empty tensor. Every entry point calls `greedy_result_init()` first; use `greedy_result_has_displacement()` before reading, and `tensor_free()` is safe on the empty result.
+- **Every backend exports its displacement.** Greedy returns `greedy_result_t.disp` at the last-scale grid (parity test: displacement correlation 0.99998 Metal, 1.00000 WebGPU), SyN returns `fwd_disp` and `rev_disp` at the full grid. Every Greedy entry point calls `greedy_result_init()` first; use `greedy_result_has_displacement()` before reading, and `tensor_free()` is safe on the empty result.
 
 - **Metal regular CC still churns small buffers.** The 11 volume-sized per-call buffers are gone (per-scale `metal_cc_workspace_t`), but `metal_box_filter_axis` still allocates, registers, syncs and unregisters a tiny kernel buffer per axis: 24 small buffers and 24 `metal_sync`s per regular-CC call. Hoist the kernel into the workspace.
 

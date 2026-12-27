@@ -13,6 +13,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
+ *   - option to write the affine and the displacement field
  */
 
 #define CFIREANTS_VERSION "0.1.20260909"
@@ -24,6 +25,7 @@
 #include "cfireants/threading.h"
 #include "cfireants/registration.h"
 #include "cfireants/losses.h"
+#include "cfireants/utils.h"
 #include "cfireants/interpolator.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,6 +74,8 @@ typedef struct {
     const char *fixed_path;
     const char *moving_path;
     const char *output_path;       /* output filename (e.g. warped.nii.gz) */
+    const char *output_affine;     /* optional: final affine, 4x4 text */
+    const char *output_warp;       /* optional: displacement field, NIfTI */
     const char *skullstrip_mask;   /* mask in moving/template space */
     float skullstrip_threshold;    /* threshold for warped mask (default 0.5) */
 
@@ -257,6 +261,10 @@ static void print_usage(const char *prog) {
         "\n"
         "Output:\n"
         "  -o, --output <file>         Output NIfTI filename (default: output.nii.gz)\n"
+        "  --output-affine <file>      Also write the affine (4x4 text, fixed -> moving, LPS mm;\n"
+        "                              --init-affine reads it back)\n"
+        "  --output-warp <file>        Also write the displacement field (NIfTI vectors, LPS mm):\n"
+        "                              moving point = affine * (x + warp(x)). CPU, WebGPU, CUDA\n"
         "\n"
         "Backend:\n"
         "  --backend <name>            cpu, metal, webgpu, cuda (default: best available)\n"
@@ -371,6 +379,32 @@ static void set_preset(cli_config_t *cfg, const char *preset) {
     }
 }
 
+/* Options that the chosen stages or backend cannot honor: say so and stop */
+static int check_options(const cli_config_t *cfg) {
+    int n_deformable = 0;
+    for (int i = 0; i < cfg->n_stages; i++)
+        n_deformable += cfg->stages[i].type == STAGE_SYN || cfg->stages[i].type == STAGE_GREEDY;
+
+    if (cfg->output_warp) {
+        if (!n_deformable) {
+            fprintf(stderr, "--output-warp needs a SyN or Greedy stage; "
+                    "use --output-affine for linear stages\n");
+            return -1;
+        }
+        if (cfg->backend == BACKEND_METAL) {
+            fprintf(stderr, "--output-warp is not supported on Metal; "
+                    "use --backend cpu or webgpu\n");
+            return -1;
+        }
+        if (cfg->skullstrip_mask) {
+            fprintf(stderr, "--output-warp does not go with --skullstrip, "
+                    "which applies only the affine\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int parse_args(int argc, char **argv, cli_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->output_path = "output.nii.gz";
@@ -407,6 +441,10 @@ static int parse_args(int argc, char **argv, cli_config_t *cfg) {
             NEED_ARG(); cfg->moving_path = argv[++i];
         } else if (strcmp(arg, "-o") == 0 || strcmp(arg, "--output") == 0) {
             NEED_ARG(); cfg->output_path = argv[++i];
+        } else if (strcmp(arg, "--output-affine") == 0) {
+            NEED_ARG(); cfg->output_affine = argv[++i];
+        } else if (strcmp(arg, "--output-warp") == 0) {
+            NEED_ARG(); cfg->output_warp = argv[++i];
         } else if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0) {
             if (i + 1 < argc && argv[i+1][0] >= '0' && argv[i+1][0] <= '9')
                 cfg->verbose = atoi(argv[++i]);
@@ -501,7 +539,7 @@ static int parse_args(int argc, char **argv, cli_config_t *cfg) {
     if (cfg->n_stages == 0)
         set_preset(cfg, "syn");
 
-    return 0;
+    return check_options(cfg);
 }
 
 static const char *stage_name(stage_type_t t) {
@@ -514,6 +552,13 @@ static const char *stage_name(stage_type_t t) {
     return "?";
 }
 
+/* A result with NaN or infinity in it is a failure, not an image to save */
+static int check_finite(const char *stage, const float *v, size_t n) {
+    if (!v || cpu_all_finite(v, n)) return 0;
+    fprintf(stderr, "%s: the transform is not finite (NaN in an image?); no output written\n", stage);
+    return -1;
+}
+
 int main(int argc, char **argv) {
     int exit_code = 1;   /* every goto cleanup is a failure path */
     cli_config_t cfg;
@@ -522,6 +567,8 @@ int main(int argc, char **argv) {
     cfireants_verbose = cfg.verbose;
     image_t fixed = {0}, moving = {0};
     tensor_t final_moved = {0};
+    tensor_t final_disp = {0};        /* warp behind final_moved (--output-warp only) */
+    float final_affine[4][4] = {{0}}; /* affine behind the output image */
 
     /* Initialize backend */
     cfireants_init_cpu();
@@ -780,8 +827,17 @@ int main(int argc, char **argv) {
             }
             if (final_moved.data) tensor_free(&final_moved);
             final_moved = result.moved;
+            memcpy(final_affine, affine_44, sizeof(final_affine));
+            int finite = check_finite("SyN", result.fwd_disp.data, result.fwd_disp.numel) == 0 &&
+                         check_finite("SyN", result.rev_disp.data, result.rev_disp.numel) == 0;
+            if (cfg.output_warp && finite) {
+                tensor_free(&final_disp);
+                rc = syn_total_disp(&result, fD, fH, fW, &final_disp);
+            }
             tensor_free(&result.fwd_disp);
             tensor_free(&result.rev_disp);
+            if (!finite) goto cleanup;
+            if (rc != 0) { fprintf(stderr, "No displacement field from this stage\n"); goto cleanup; }
             /* NCC printed per-stage above */
             if (cfireants_verbose >= 1) fprintf(stderr, "  %s: %.1fs (NCC %.4f)\n", stage_name(s->type), get_time() - t0, result.ncc_loss);
 
@@ -820,13 +876,39 @@ int main(int argc, char **argv) {
             }
             if (final_moved.data) tensor_free(&final_moved);
             final_moved = result.moved;
-            tensor_free(&result.disp);
+            memcpy(final_affine, affine_44, sizeof(final_affine));
+            int finite = check_finite("Greedy", result.disp.data, result.disp.numel) == 0;
+            if (cfg.output_warp) {   /* keep the field, on the last level's grid */
+                tensor_free(&final_disp);
+                final_disp = result.disp;
+                if (!final_disp.data) { fprintf(stderr, "No displacement field from this stage\n"); goto cleanup; }
+            } else tensor_free(&result.disp);
+            if (!finite) goto cleanup;
             /* NCC printed per-stage above */
             if (cfireants_verbose >= 1) fprintf(stderr, "  %s: %.1fs (NCC %.4f)\n", stage_name(s->type), get_time() - t0, result.ncc_loss);
         }
+        if (check_finite(stage_name(s->type), &affine_44[0][0], 16) != 0) goto cleanup;
     }
 
     if (cfireants_verbose >= 1) fprintf(stderr, "\nTotal: %.1fs\n", get_time() - t_total);
+
+    /* The transform behind the output image. A linear stage after a deformable one
+     * does not change that image, so it does not change the transform either. */
+    if (!final_moved.data || cfg.skullstrip_mask)
+        memcpy(final_affine, affine_44, sizeof(final_affine));
+    if (cfg.output_affine) {
+        if (cfireants_verbose >= 1) fprintf(stderr, "Saving: %s\n", cfg.output_affine);
+        if (ensure_parent_dir(cfg.output_affine) != 0 ||
+            transform_save_affine(cfg.output_affine, final_affine) != 0) goto cleanup;
+    }
+    if (cfg.output_warp) {
+        if (cfireants_verbose >= 1) fprintf(stderr, "Saving: %s\n", cfg.output_warp);
+        tensor_t mm;
+        int rc = ensure_parent_dir(cfg.output_warp);
+        if (rc == 0) rc = transform_disp_to_mm(&fixed, &moving, final_affine, &final_disp, &mm);
+        if (rc == 0) { rc = transform_save_warp(cfg.output_warp, cfg.fixed_path, &mm); tensor_free(&mm); }
+        if (rc != 0) goto cleanup;
+    }
 
     /* Skullstrip mode: only produce skull-stripped image */
     if (cfg.skullstrip_mask) {
@@ -902,6 +984,7 @@ int main(int argc, char **argv) {
     exit_code = 0;
 
 cleanup:
+    tensor_free(&final_disp);
     tensor_free(&final_moved);
     image_free(&fixed);
     image_free(&moving);

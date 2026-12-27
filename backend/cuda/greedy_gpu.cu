@@ -23,6 +23,7 @@
  * Modified from upstream cfireants, 2026-12:
  *   - apply the warp when the last shrink factor is not 1
  *   - refuse single planes
+ *   - option to write the affine and the displacement field
  */
 
 #include <cuda_runtime.h>
@@ -368,6 +369,14 @@ int greedy_register_gpu(const image_t *fixed, const image_t *moving,
         }
 
         cudaFree(d_base); cudaFree(d_sg); cudaFree(d_moved_full);
+    }
+
+    /* Export the warp on the last level's grid, as the other backends do */
+    if (d_warp) {
+        int shape[5] = {1, prev_dD, prev_dH, prev_dW, 3};
+        if (tensor_alloc(&result->disp, 5, shape, DTYPE_FLOAT32, DEVICE_CPU) == 0)
+            cudaMemcpy(result->disp.data, d_warp, result->disp.numel * sizeof(float),
+                       cudaMemcpyDeviceToHost);
     }
 
     /* Cleanup */

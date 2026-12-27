@@ -22,6 +22,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - refuse single planes
+ *   - option to write the affine and the displacement field
  */
 
 #include <cuda_runtime.h>
@@ -424,6 +425,13 @@ int syn_register_gpu(const image_t *fixed, const image_t *moving,
         int shape[5] = {1, 1, fD, fH, fW};
         tensor_alloc(&result->moved, 5, shape, DTYPE_FLOAT32, DEVICE_CPU);
         cudaMemcpy(result->moved.data, d_moved_full, fSpatial * sizeof(float), cudaMemcpyDeviceToHost);
+
+        /* Export both warps on the full grid, as the other backends do */
+        int dshape[5] = {1, fD, fH, fW, 3};
+        if (tensor_alloc(&result->fwd_disp, 5, dshape, DTYPE_FLOAT32, DEVICE_CPU) == 0)
+            cudaMemcpy(result->fwd_disp.data, d_fwd_full, n3 * sizeof(float), cudaMemcpyDeviceToHost);
+        if (tensor_alloc(&result->rev_disp, 5, dshape, DTYPE_FLOAT32, DEVICE_CPU) == 0)
+            cudaMemcpy(result->rev_disp.data, d_rev_full, n3 * sizeof(float), cudaMemcpyDeviceToHost);
 
         if (d_fwd_full != d_fwd_warp) cudaFree(d_fwd_full);
         if (d_rev_full != d_rev_warp) cudaFree(d_rev_full);

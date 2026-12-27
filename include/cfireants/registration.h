@@ -3,6 +3,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
+ *   - option to write the affine and the displacement field
  */
 
 #ifndef CFIREANTS_REGISTRATION_H
@@ -207,9 +208,8 @@ static inline int greedy_result_init(greedy_result_t *result) {
     return 0;
 }
 
-/* Successful CPU, Metal, and WebGPU registrations export the displacement.
- * Keep the predicate for callers that also build another accelerator backend
- * or inspect a failed/partially populated result. */
+/* Successful registrations export the displacement on every backend. Keep the
+ * predicate for callers that inspect a failed/partially populated result. */
 static inline int greedy_result_has_displacement(const greedy_result_t *result) {
     return result != NULL && result->disp.data != NULL;
 }
@@ -300,6 +300,29 @@ int syn_register_metal(const image_t *fixed, const image_t *moving,
 /* Evaluate SyN result: warp moving into fixed space */
 int syn_evaluate(const image_t *fixed, const image_t *moving,
                  const syn_result_t *result, tensor_t *output);
+
+/* ------------------------------------------------------------------ */
+/* Transform output                                                    */
+/* ------------------------------------------------------------------ */
+
+/* The warp a SyN result applies after the affine: fwd composed with inverse(rev),
+ * on a [D,H,W] grid, in the normalized coordinates of the moving image. For
+ * Greedy this is result.disp. Allocates total [1,D,H,W,3]. */
+int syn_total_disp(const syn_result_t *result, int D, int H, int W, tensor_t *total);
+
+/* Convert such a warp to the ITK/ANTs convention on the fixed grid (LPS, mm):
+ * moving point = A * (x + u(x)) for a fixed point x. Allocates mm [1,D,H,W,3]. */
+int transform_disp_to_mm(const image_t *fixed, const image_t *moving,
+                         const float affine_44[4][4], const tensor_t *disp,
+                         tensor_t *mm);
+
+/* Write A as 4x4 text (fixed point -> moving point, LPS mm), the format that
+ * --init-affine reads. */
+int transform_save_affine(const char *path, const float affine_44[4][4]);
+
+/* Write u as a 5-D NIfTI vector image (nx, ny, nz, 1, 3) with the grid of
+ * ref_path, the fixed image. The vectors stay in LPS mm. */
+int transform_save_warp(const char *path, const char *ref_path, const tensor_t *mm);
 
 #ifdef __cplusplus
 }

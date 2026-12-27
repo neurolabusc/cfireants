@@ -109,6 +109,8 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 | `-f, --fixed <file>` | Fixed (stationary) NIfTI image |
 | `-m, --moving <file>` | Moving image to register |
 | `-o, --output <file>` | Output NIfTI filename (default: `output.nii.gz`) |
+| `--output-affine <file>` | Also write the affine (see [Output](#output)) |
+| `--output-warp <file>` | Also write the displacement field (CPU, WebGPU, CUDA; see [Output](#output)) |
 | `--backend <name>` | `cpu`, `metal`, `webgpu`, `cuda` (default: best available) |
 | `--trilinear` | Use blur + trilinear downsampling (default and shared by every backend) |
 | `--fft` | Use FFT downsampling on a GPU backend; CPU reports that it will remain trilinear |
@@ -136,6 +138,21 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 ### Output
 
 - `-o <file>` — Moving image resampled into fixed space (registration mode), or skull-stripped fixed image (when `--skullstrip` used)
+
+- `--output-affine <file>` — The affine as 4x4 text. `--init-affine` reads it back
+- `--output-warp <file>` — The displacement field of the last SyN or Greedy stage as a NIfTI vector
+  image (`nx, ny, nz, 1, 3`) on the fixed grid
+
+Both files use the ITK/ANTs convention. They map a point `x` of the fixed image to the point of
+the moving image that belongs there, in physical space (**LPS**, mm):
+
+```
+moving point = A · (x + warp(x))
+```
+
+The affine is applied after the displacement, as in `antsApplyTransforms -t warp -t affine`. NIfTI
+headers are RAS: negate x and y of a header coordinate before using these files. The displacement
+field is written as a NIfTI `VECTOR`, which ITK reads without a change of sign.
 
 ### Single planes
 

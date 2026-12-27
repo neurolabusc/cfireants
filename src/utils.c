@@ -3,6 +3,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
+ *   - option to write the affine and the displacement field
  */
 
 #include "cfireants/utils.h"
@@ -508,4 +509,61 @@ void cpu_warp_inverse(const float *u, float *inv, int D, int H, int W, int n_ite
         memcpy(inv, tmp, n3 * sizeof(float));
     }
     free(tmp);
+}
+
+void cpu_compose_disp(const float *fwd, float *inv, int D, int H, int W) {
+    disp_sample_context_t c = {fwd, inv, inv, D, H, W, 1};
+    cfireants_parallel_for((size_t)D * H * W, 4096, disp_sample_range, &c);
+}
+
+/* ------------------------------------------------------------------ */
+/* Displacement field resize                                           */
+/* ------------------------------------------------------------------ */
+
+/* Helper: permute [1,D,H,W,3] <-> [1,3,D,H,W] */
+static void permute_dhw3_to_3dhw(const float *src, float *dst,
+                                  int D, int H, int W) {
+    for (int d = 0; d < D; d++)
+        for (int h = 0; h < H; h++)
+            for (int w = 0; w < W; w++)
+                for (int c = 0; c < 3; c++)
+                    dst[((size_t)c*D+d)*H*W + h*W + w] =
+                        src[((size_t)d*H+h)*W*3 + w*3 + c];
+}
+
+static void permute_3dhw_to_dhw3(const float *src, float *dst,
+                                  int D, int H, int W) {
+    for (int d = 0; d < D; d++)
+        for (int h = 0; h < H; h++)
+            for (int w = 0; w < W; w++)
+                for (int c = 0; c < 3; c++)
+                    dst[((size_t)d*H+h)*W*3 + w*3 + c] =
+                        src[((size_t)c*D+d)*H*W + h*W + w];
+}
+
+int cpu_resize_disp(const tensor_t *in, tensor_t *out, int nD, int nH, int nW) {
+    int oD = in->shape[1], oH = in->shape[2], oW = in->shape[3];
+    tensor_t img;
+    int is[5] = {1, 3, oD, oH, oW};
+    tensor_alloc(&img, 5, is, DTYPE_FLOAT32, DEVICE_CPU);
+    permute_dhw3_to_3dhw(tensor_data_f32(in), tensor_data_f32(&img), oD, oH, oW);
+    tensor_t resized;
+    int rs[5] = {1, 3, nD, nH, nW};
+    tensor_alloc(&resized, 5, rs, DTYPE_FLOAT32, DEVICE_CPU);
+    cpu_trilinear_resize(&img, &resized, 1);
+    tensor_free(&img);
+    int os[5] = {1, nD, nH, nW, 3};
+    tensor_alloc(out, 5, os, DTYPE_FLOAT32, DEVICE_CPU);
+    permute_3dhw_to_dhw3(tensor_data_f32(&resized), tensor_data_f32(out), nD, nH, nW);
+    tensor_free(&resized);
+    return 0;
+}
+
+int cpu_all_finite(const float *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, &v[i], sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) return 0;
+    }
+    return 1;
 }

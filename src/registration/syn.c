@@ -17,6 +17,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
+ *   - option to write the affine and the displacement field
  */
 
 #include "cfireants/registration.h"
@@ -27,46 +28,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-
-/* Helper: permute [1,D,H,W,3] <-> [1,3,D,H,W] */
-static void permute_dhw3_to_3dhw(const float *src, float *dst,
-                                  int D, int H, int W) {
-    for (int d = 0; d < D; d++)
-        for (int h = 0; h < H; h++)
-            for (int w = 0; w < W; w++)
-                for (int c = 0; c < 3; c++)
-                    dst[((size_t)c*D+d)*H*W + h*W + w] =
-                        src[((size_t)d*H+h)*W*3 + w*3 + c];
-}
-
-static void permute_3dhw_to_dhw3(const float *src, float *dst,
-                                  int D, int H, int W) {
-    for (int d = 0; d < D; d++)
-        for (int h = 0; h < H; h++)
-            for (int w = 0; w < W; w++)
-                for (int c = 0; c < 3; c++)
-                    dst[((size_t)d*H+h)*W*3 + w*3 + c] =
-                        src[((size_t)c*D+d)*H*W + h*W + w];
-}
-
-/* Resize a [1,D,H,W,3] displacement field via trilinear interpolation */
-static int resize_disp(const tensor_t *in, tensor_t *out, int nD, int nH, int nW) {
-    int oD = in->shape[1], oH = in->shape[2], oW = in->shape[3];
-    tensor_t img;
-    int is[5] = {1, 3, oD, oH, oW};
-    tensor_alloc(&img, 5, is, DTYPE_FLOAT32, DEVICE_CPU);
-    permute_dhw3_to_3dhw(tensor_data_f32(in), tensor_data_f32(&img), oD, oH, oW);
-    tensor_t resized;
-    int rs[5] = {1, 3, nD, nH, nW};
-    tensor_alloc(&resized, 5, rs, DTYPE_FLOAT32, DEVICE_CPU);
-    cpu_trilinear_resize(&img, &resized, 1);
-    tensor_free(&img);
-    int os[5] = {1, nD, nH, nW, 3};
-    tensor_alloc(out, 5, os, DTYPE_FLOAT32, DEVICE_CPU);
-    permute_3dhw_to_dhw3(tensor_data_f32(&resized), tensor_data_f32(out), nD, nH, nW);
-    tensor_free(&resized);
-    return 0;
-}
 
 /* Separable Gaussian blur on [D,H,W,3] interleaved displacement field (in-place) */
 int syn_register(const image_t *fixed, const image_t *moving,
@@ -164,8 +125,8 @@ int syn_register(const image_t *fixed, const image_t *moving,
             tensor_alloc(&rev_disp, 5, ds, DTYPE_FLOAT32, DEVICE_CPU);
         } else if (fwd_disp.shape[1] != dD || fwd_disp.shape[2] != dH || fwd_disp.shape[3] != dW) {
             tensor_t new_fwd, new_rev;
-            resize_disp(&fwd_disp, &new_fwd, dD, dH, dW);
-            resize_disp(&rev_disp, &new_rev, dD, dH, dW);
+            cpu_resize_disp(&fwd_disp, &new_fwd, dD, dH, dW);
+            cpu_resize_disp(&rev_disp, &new_rev, dD, dH, dW);
             tensor_free(&fwd_disp); tensor_free(&rev_disp);
             fwd_disp = new_fwd; rev_disp = new_rev;
         }
@@ -323,8 +284,8 @@ int syn_evaluate(const image_t *fixed, const image_t *moving,
     /* Resize warps to full resolution if needed */
     tensor_t full_fwd, full_rev;
     if (result->fwd_disp.shape[1] != fD || result->fwd_disp.shape[2] != fH || result->fwd_disp.shape[3] != fW) {
-        resize_disp(&result->fwd_disp, &full_fwd, fD, fH, fW);
-        resize_disp(&result->rev_disp, &full_rev, fD, fH, fW);
+        cpu_resize_disp(&result->fwd_disp, &full_fwd, fD, fH, fW);
+        cpu_resize_disp(&result->rev_disp, &full_rev, fD, fH, fW);
     } else {
         tensor_view(&full_fwd, &result->fwd_disp);
         tensor_view(&full_rev, &result->rev_disp);

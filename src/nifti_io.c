@@ -3,6 +3,9 @@
  * Replaces niftilib (nifti2_io.c) and znzlib (znzlib.c).
  * Public domain code based on work by Robert W Cox, Mark Jenkinson,
  * Rick Reynolds, and Chris Rorden.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - nifti_image_write() reports a failed write
  */
 
 #include "cfireants/nifti_io.h"
@@ -2003,27 +2006,29 @@ static int doPigz_write(nifti_image *nim, void *hdr, int hdrsize)
 #endif
 #endif
 
-void nifti_image_write(nifti_image *nim)
+/* Returns 0 when the whole file was written */
+int nifti_image_write(nifti_image *nim)
 {
    nifti_1_header n1hdr;
    nifti_2_header n2hdr;
    NIIFILE fp;
    int nver = 1;
    int hsize = (int)sizeof(nifti_1_header);
+   int bad = 0;
 
-   if (!nim || !nifti_validfilename(nim->fname)) return;
-   if (!nim->data) return;
+   if (!nim || !nifti_validfilename(nim->fname)) return -1;
+   if (!nim->data) return -1;
 
    int isStdOut = isStdOutFcn(nim);
 
    if (nim->nifti_type == NIFTI_FTYPE_NIFTI2_1 || nim->nifti_type == NIFTI_FTYPE_NIFTI2_2) {
       nifti_set_iname_offset(nim, 2);
-      if (nifti_convert_nim2n2hdr(nim, &n2hdr)) return;
+      if (nifti_convert_nim2n2hdr(nim, &n2hdr)) return -1;
       nver = 2;
       hsize = (int)sizeof(nifti_2_header);
    } else {
       nifti_set_iname_offset(nim, 1);
-      if (nifti_convert_nim2n1hdr(nim, &n1hdr)) return;
+      if (nifti_convert_nim2n1hdr(nim, &n1hdr)) return -1;
    }
 
    /* ensure iname is set for 2-file formats */
@@ -2031,7 +2036,7 @@ void nifti_image_write(nifti_image *nim)
       if (nim->iname && strcmp(nim->iname, nim->fname) == 0) { free(nim->iname); nim->iname = NULL; }
       if (!nim->iname) {
          nim->iname = nifti_makeimgname(nim->fname, nim->nifti_type, 0, 0);
-         if (!nim->iname) return;
+         if (!nim->iname) return -1;
       }
    }
 
@@ -2044,7 +2049,7 @@ void nifti_image_write(nifti_image *nim)
          const char *val = getenv("AFNI_COMPRESSOR");
          if (val && strstr(val, "PIGZ")) {
             void *hdr = (nver == 2) ? (void *)&n2hdr : (void *)&n1hdr;
-            if (doPigz_write(nim, hdr, hsize) == 0) return;
+            if (doPigz_write(nim, hdr, hsize) == 0) return 0;
          }
       }
 #endif
@@ -2060,23 +2065,23 @@ void nifti_image_write(nifti_image *nim)
    } else {
       fp = nii_open(nim->fname, "wb", nifti_is_gzfile(nim->fname));
    }
-   if (!fp) return;
+   if (!fp) return -1;
 
    /* write header */
    size_t ss;
    if (nver == 2) ss = nii_write(&n2hdr, 1, hsize, fp);
    else           ss = nii_write(&n1hdr, 1, hsize, fp);
-   if ((int)ss < hsize) { nii_close(&fp); return; }
+   if ((int)ss < hsize) { nii_close(&fp); return -1; }
 
    /* write extensions */
    if (nim->nifti_type != NIFTI_FTYPE_ANALYZE)
-      nifti_write_extensions(fp, nim);
+      bad |= nifti_write_extensions(fp, nim) < 0;
 
    /* for 2-file format, close header file and open image file */
    if (nim->nifti_type != NIFTI_FTYPE_NIFTI1_1 && nim->nifti_type != NIFTI_FTYPE_NIFTI2_1) {
-      nii_close(&fp);
+      bad |= nii_close(&fp) != 0;
       fp = nii_open(nim->iname, "wb", nifti_is_gzfile(nim->iname));
-      if (!fp) return;
+      if (!fp) return -1;
    }
 
    /* seek/pad to data offset and write data */
@@ -2092,9 +2097,10 @@ void nifti_image_write(nifti_image *nim)
       nii_seek(fp, (long)nim->iname_offset, SEEK_SET);
    }
    int64_t ntot = (int64_t)nim->nbyper * nim->nvox;
-   nii_write(nim->data, 1, ntot, fp);
+   bad |= nii_write(nim->data, 1, ntot, fp) != (size_t)ntot;
    nim->byteorder = nifti_short_order();
-   nii_close(&fp);
+   bad |= nii_close(&fp) != 0;
+   return bad ? -1 : 0;
 }
 
 /*========== Free / infodump ==========*/

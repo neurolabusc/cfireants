@@ -1,5 +1,8 @@
 /*
  * utils.h - Image processing utilities
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - option to write the affine and the displacement field
  */
 
 #ifndef CFIREANTS_UTILS_H
@@ -64,6 +67,16 @@ int cpu_trilinear_resize(const tensor_t *input, tensor_t *output,
  * inv: [D,H,W,3] output inverse (pre-allocated, zeroed on entry)
  * Uses trilinear interpolation with zeros padding. */
 void cpu_warp_inverse(const float *u, float *inv, int D, int H, int W, int n_iters);
+
+/* Compose in place: inv = inv + interp(fwd, id + inv), both [D,H,W,3]. */
+void cpu_compose_disp(const float *fwd, float *inv, int D, int H, int W);
+
+/* Trilinear resize of a [1,D,H,W,3] displacement field. Allocates out. */
+int cpu_resize_disp(const tensor_t *in, tensor_t *out, int nD, int nH, int nW);
+
+/* 1 when no value is NaN or infinite. Looks at the bits: with -ffast-math the
+ * compiler may drop isfinite(). */
+int cpu_all_finite(const float *v, size_t n);
 
 /* Moving-image pyramid dimensions for a given fixed-image shrink factor.
  * The shrink factor is defined on the fixed image. Applying the same integer

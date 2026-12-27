@@ -16,6 +16,7 @@
 #include "cfireants/tensor.h"
 #include "cfireants/image.h"
 #include "cfireants/registration.h"
+#include "cfireants/utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -438,6 +439,201 @@ static void test_plane_moments(void) {
     image_free(&f); image_free(&m);
 }
 
+/* ------------------------------------------------------------------ */
+/* 3. The saved affine and displacement field                          */
+/* ------------------------------------------------------------------ */
+
+/* Everything below reads only the files, with its own arithmetic: header (RAS) to
+ * LPS mm, moving = A * (x + u(x)), then trilinear in moving voxels. */
+static void lps_matrix(const nifti_image *nim, mat44d *M) {
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) M->m[i][j] = (i < 2 ? -1.0 : 1.0) * nim->sto_xyz.m[i][j];
+}
+
+static double sample(const float *v, int nx, int ny, int nz, const double q[3]) {
+    double sum = 0;
+    int b[3]; double f[3];
+    for (int i = 0; i < 3; i++) { b[i] = (int)floor(q[i]); f[i] = q[i] - b[i]; }
+    for (int k = 0; k < 8; k++) {
+        int x = b[0] + (k & 1), y = b[1] + ((k >> 1) & 1), z = b[2] + (k >> 2);
+        if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) continue;
+        sum += v[((size_t)z * ny + y) * nx + x] * ((k & 1) ? f[0] : 1 - f[0]) *
+               (((k >> 1) & 1) ? f[1] : 1 - f[1]) * ((k >> 2) ? f[2] : 1 - f[2]);
+    }
+    return sum;
+}
+
+typedef struct { frame_t F; double sp[3]; int n[3]; } grid_t;
+
+/* The fixed image as a file: only its header matters here */
+static void write_grid(const char *path, const grid_t *g, const image_t *img) {
+    nifti_image nim;
+    grid_header(&nim, g->n[0], g->n[1], g->n[2], g->sp, &g->F);
+    nim.dim[0] = 3;
+    nim.dim[1] = nim.nx; nim.dim[2] = nim.ny; nim.dim[3] = nim.nz;
+    nim.dim[4] = nim.dim[5] = nim.dim[6] = nim.dim[7] = 1;
+    nim.nt = nim.nu = nim.nv = nim.nw = 1;
+    nim.pixdim[1] = nim.dx; nim.pixdim[2] = nim.dy; nim.pixdim[3] = nim.dz;
+    nim.nvox = img->data.numel;
+    nim.nifti_type = 1;
+    nim.iname_offset = 352;
+    nim.fname = nim.iname = (char *)path;
+    nim.data = img->data.data;
+    nifti_image_write(&nim);
+}
+
+/* Returns 0 and: the largest difference between `moved` and the moving image
+ * resampled through the files, and the mean distance (mm) from the true map. */
+static int check_files(const char *warp, const char *aff, const grid_t *gf, const grid_t *gm,
+                       const image_t *moving, const float *moved, const truth_t *T,
+                       double *worst, double *mm) {
+    nifti_image *w = nifti_image_read(warp, 1);
+    FILE *f = fopen(aff, "r");
+    double A[4][4];
+    if (!w || !f) return -1;
+    for (int i = 0; i < 16; i++) if (fscanf(f, "%lf", &A[i / 4][i % 4]) != 1) return -1;
+    fclose(f);
+    int nx = gf->n[0], ny = gf->n[1], nz = gf->n[2];
+    if (w->ndim != 5 || w->nx != nx || w->ny != ny || w->nz != nz || w->nt != 1 || w->nu != 3 ||
+        w->intent_code != NIFTI_INTENT_VECTOR || w->datatype != DT_FLOAT32) return -1;
+    mat44d X, V, Vi;
+    lps_matrix(w, &X);
+    mat44d_identity(&V);
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) V.m[i][j] = gm->F.ax[i][j] * gm->sp[j];
+        V.m[i][3] = gm->F.o[i];
+    }
+    mat44d_inverse(&Vi, &V);
+    const float *u = (const float *)w->data;
+    size_t n = (size_t)nx * ny * nz;
+    int border = nz == 1 ? 8 : 6, count = 0;
+    *worst = *mm = 0;
+    for (size_t s = 0; s < n; s++) {
+        int v[3] = {(int)(s % nx), (int)(s / nx % ny), (int)(s / nx / ny)}, inside = 1;
+        double p[3], P[3], q[3], local[3], want[3], d2 = 0;
+        for (int i = 0; i < 3; i++) {
+            P[i] = X.m[i][0] * v[0] + X.m[i][1] * v[1] + X.m[i][2] * v[2] + X.m[i][3] + u[i * n + s];
+            local[i] = v[i] * gf->sp[i];
+            if (gf->n[i] > 1 && (v[i] < border || v[i] >= gf->n[i] - border)) inside = 0;
+        }
+        for (int i = 0; i < 3; i++)
+            p[i] = A[i][0] * P[0] + A[i][1] * P[1] + A[i][2] * P[2] + A[i][3];
+        for (int i = 0; i < 3; i++)
+            q[i] = Vi.m[i][0] * p[0] + Vi.m[i][1] * p[1] + Vi.m[i][2] * p[2] + Vi.m[i][3];
+        if (!inside) continue;
+        double d = fabs(sample(tensor_data_f32(&moving->data), gm->n[0], gm->n[1], gm->n[2], q) - moved[s]);
+        if (d > *worst) *worst = d;
+        truth_map(T, local, want);
+        for (int i = 0; i < 3; i++) d2 += (q[i] * gm->sp[i] - want[i]) * (q[i] * gm->sp[i] - want[i]);
+        *mm += sqrt(d2); count++;
+    }
+    *mm /= count;
+    nifti_image_free(w);
+    return 0;
+}
+
+static void test_transform_files(void) {
+    printf("\n  Saved affine and displacement field, applied from the files:\n");
+    const double a = sqrt(3) / 2, b = 0.5;
+    /* Fixed and moving grids differ in size, spacing, origin and orientation */
+    const grid_t grids[2][2] = {
+        {{{{{a, b*b, b*a},{0, a, -b},{-b, a*b, a*a}}, {10, -20, 30}}, {1, 1.2, 1.1}, {44, 40, 36}},
+         {{{{0, 0, 1},{1, 0, 0},{0, 1, 0}}, {-35, 12, 7}}, {1.1, 1, 0.9}, {48, 56, 52}}},
+        {{{{{1,0,0},{0,0,-1},{0,1,0}}, {-60, 25, -40}}, {1, 1.1, 1}, {96, 80, 1}},
+         {{{{0,1,0},{0,0,1},{1,0,0}}, {5, 40, -3}}, {1.1, 0.9, 1}, {96, 112, 1}}}};
+    static const int scales[3] = {4, 2, 1}, iters[3] = {80, 60, 30};
+    const char *shape[2] = {"volume", "plane"};
+    const char *ff = "test_synthetic_fixed.nii", *wf = "test_synthetic_warp.nii",
+               *af = "test_synthetic_affine.txt";
+    char what[96];
+    for (int g = 0; g < 2; g++) {
+        const grid_t *gf = &grids[g][0], *gm = &grids[g][1];
+        truth_t T;
+        double c[3];
+        for (int i = 0; i < 3; i++) c[i] = gf->n[i] > 1 ? gf->n[i] * gf->sp[i] / 2 : 0;
+        identity_truth(&T, c);
+        plane_affine(&T, 4, 0.97, 2.5, 3);
+        T.t[2] = g ? 0 : 4;
+        T.amp = 2.0; T.flat = g;
+        image_t fixed, moving;
+        if (make_image(&fixed, gf->n[0], gf->n[1], gf->n[2], gf->sp, &gf->F, &T) != 0 ||
+            make_image(&moving, gm->n[0], gm->n[1], gm->n[2], gm->sp, &gm->F, NULL) != 0) { n_fail++; return; }
+        write_grid(ff, gf, &fixed);
+        /* Start from the true affine: moving frame * T without the bend * fixed frame^-1 */
+        float A[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 1}};
+        double o[3];
+        for (int i = 0; i < 3; i++) {
+            o[i] = T.t[i] + c[i];
+            for (int j = 0; j < 3; j++) o[i] -= T.A[i][j] * c[j];
+        }
+        for (int i = 0; i < 3; i++) {
+            double t = gm->F.o[i];
+            for (int j = 0; j < 3; j++) t += gm->F.ax[i][j] * o[j];
+            for (int j = 0; j < 3; j++) {
+                double v = 0;
+                for (int k = 0; k < 3; k++)
+                    for (int l = 0; l < 3; l++) v += gm->F.ax[i][k] * T.A[k][l] * gf->F.ax[j][l];
+                A[i][j] = (float)v;
+                t -= v * gf->F.o[j];
+            }
+            A[i][3] = (float)t;
+        }
+        for (int bk = 0; bk < N_BK; bk++)
+            for (int method = 0; method < 2; method++)
+                for (int levels = 3; levels >= 2; levels--) {   /* last factor 1, then 2 */
+                    if (!have[bk] || bk == BK_METAL || (g && bk == BK_CUDA) || (g && levels == 2)) continue;
+                    greedy_result_t gr = {0};
+                    syn_result_t sr = {0};
+                    tensor_t disp = {0}, mm = {0};
+                    int rc;
+                    if (method == 0) {
+                        greedy_opts_t go = {.n_scales = levels, .scales = scales, .iterations = iters,
+                            .cc_kernel_size = 5, .lr = 0.25f, .smooth_warp_sigma = 0.5f,
+                            .smooth_grad_sigma = 1.0f, .tolerance = 1e-6f, .max_tolerance_iters = 10};
+                        rc = run_greedy(bk, &fixed, &moving, A, go, &gr);
+                        disp = gr.disp;
+                    } else {
+                        syn_opts_t so = {.n_scales = levels, .scales = scales, .iterations = iters,
+                            .cc_kernel_size = 5, .lr = 0.25f, .smooth_warp_sigma = 0.5f,
+                            .smooth_grad_sigma = 1.0f, .tolerance = 1e-6f, .max_tolerance_iters = 10};
+                        rc = run_syn(bk, &fixed, &moving, A, so, &sr);
+                        if (rc == 0) rc = syn_total_disp(&sr, gf->n[2], gf->n[1], gf->n[0], &disp);
+                    }
+                    double worst = 0, dist = 0;
+                    if (rc == 0) rc = transform_disp_to_mm(&fixed, &moving, A, &disp, &mm);
+                    if (rc == 0) rc = transform_save_warp(wf, ff, &mm);
+                    if (rc == 0) rc = transform_save_affine(af, A);
+                    if (rc == 0) rc = check_files(wf, af, gf, gm, &moving, tensor_data_f32(
+                                          method ? &sr.moved : &gr.moved), &T, &worst, &dist);
+                    snprintf(what, sizeof(what), "%s, %s, last factor %d: files vs output",
+                             shape[g], method ? "SyN" : "Greedy", scales[levels - 1]);
+                    check(rc == 0 && worst < 0.05, BK_NAME[bk], what, worst, 0.05);
+                    snprintf(what, sizeof(what), "%s, %s, last factor %d: mm from truth",
+                             shape[g], method ? "SyN" : "Greedy", scales[levels - 1]);
+                    check(rc == 0 && dist < 0.35, BK_NAME[bk], what, dist, 0.35);
+                    tensor_free(&disp); tensor_free(&mm); tensor_free(&gr.moved);
+                    tensor_free(&sr.fwd_disp); tensor_free(&sr.rev_disp); tensor_free(&sr.moved);
+                }
+        image_free(&fixed); image_free(&moving);
+    }
+
+    /* A file that cannot be written is an error */
+    image_t img;
+    tensor_t u;
+    int us[5] = {1, 36, 40, 44, 3};
+    if (make_image(&img, 44, 40, 36, grids[0][0].sp, &AXIAL, NULL) != 0 ||
+        tensor_alloc(&u, 5, us, DTYPE_FLOAT32, DEVICE_CPU) != 0) { n_fail++; return; }
+    write_grid(ff, &grids[0][0], &img);
+    int refused = transform_save_warp("no_such_folder/w.nii", ff, &u) != 0 &&
+                  transform_save_affine("no_such_folder/a.txt", ID44) != 0;
+    check(refused, "CPU", "reports files it cannot write", refused, 1);
+    const float odd[4] = {1, -INFINITY, NAN, 0};
+    int found = cpu_all_finite(odd, 1) && !cpu_all_finite(odd, 2) && !cpu_all_finite(odd + 2, 2);
+    check(found, "CPU", "finds NaN and infinity", found, 1);
+    tensor_free(&u); image_free(&img);
+    remove(ff); remove(wf); remove(af);
+}
+
 int main(void) {
     cfireants_verbose = 0;
     cfireants_init_cpu();
@@ -458,6 +654,7 @@ int main(void) {
     test_last_shrink_factor();
     test_planes();
     test_plane_moments();
+    test_transform_files();
 
     printf("\n%s\n", n_fail ? "FAILED" : "PASSED");
     cfireants_cleanup();
