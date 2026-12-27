@@ -18,6 +18,7 @@
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
  *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include "cfireants/registration.h"
@@ -77,6 +78,12 @@ int syn_register(const image_t *fixed, const image_t *moving,
     tensor_init(&rev_m); tensor_init(&rev_v);
     int fwd_step = 0, rev_step = 0;
     float beta1 = 0.9f, beta2 = 0.99f, eps = 1e-8f;
+
+    /* With normalized borders the step leaves the warp unsmoothed, and the
+     * normalized blur follows it. */
+    void (*blur_disp)(float *, int, int, int, float) =
+        opts.normalize_borders ? cpu_blur_disp_dhw3_norm : cpu_blur_disp_dhw3;
+    float step_sigma = opts.normalize_borders ? 0 : opts.smooth_warp_sigma;
 
     for (int si = 0; si < opts.n_scales; si++) {
         int scale = opts.scales[si];
@@ -193,18 +200,22 @@ int syn_register(const image_t *fixed, const image_t *moving,
             /* 6. Smooth gradients */
             float *gfwd = tensor_data_f32(&grad_fwd_grid);
             float *grev = tensor_data_f32(&grad_rev_grid);
-            cpu_blur_disp_dhw3(gfwd, dD, dH, dW, opts.smooth_grad_sigma);
-            cpu_blur_disp_dhw3(grev, dD, dH, dW, opts.smooth_grad_sigma);
+            blur_disp(gfwd, dD, dH, dW, opts.smooth_grad_sigma);
+            blur_disp(grev, dD, dH, dW, opts.smooth_grad_sigma);
 
             /* 7-8. WarpAdam step for both warps */
             cpu_warp_adam_step(tensor_data_f32(&fwd_disp), gfwd,
                                tensor_data_f32(&fwd_m), tensor_data_f32(&fwd_v),
                                adam_dir_fwd, dD, dH, dW, &fwd_step,
-                               opts.lr, beta1, beta2, eps, opts.smooth_warp_sigma);
+                               opts.lr, beta1, beta2, eps, step_sigma);
             cpu_warp_adam_step(tensor_data_f32(&rev_disp), grev,
                                tensor_data_f32(&rev_m), tensor_data_f32(&rev_v),
                                adam_dir_rev, dD, dH, dW, &rev_step,
-                               opts.lr, beta1, beta2, eps, opts.smooth_warp_sigma);
+                               opts.lr, beta1, beta2, eps, step_sigma);
+            if (opts.normalize_borders) {
+                blur_disp(tensor_data_f32(&fwd_disp), dD, dH, dW, opts.smooth_warp_sigma);
+                blur_disp(tensor_data_f32(&rev_disp), dD, dH, dW, opts.smooth_warp_sigma);
+            }
 
             /* Cleanup iteration tensors (before potential break) */
             tensor_free(&fwd_sg); tensor_free(&rev_sg);

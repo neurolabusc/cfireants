@@ -9,6 +9,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - add wgpu_resize_warp()
+ *   - option to smooth a warp without loss at the borders
  */
 
 #ifndef CFIREANTS_WEBGPU_KERNELS_H
@@ -145,7 +146,7 @@ void wgpu_fused_compositive_update(
 
 void wgpu_blur_disp_dhw3(WGPUBuffer data, WGPUBuffer scratch,
                           int D, int H, int W,
-                          WGPUBuffer kernel, int klen);
+                          WGPUBuffer kernel, int klen, int normalize);
 
 /* --- Adam moments + direction (for WarpAdam) --- */
 

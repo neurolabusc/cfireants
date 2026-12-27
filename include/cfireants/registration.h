@@ -4,6 +4,7 @@
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
  *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
  */
 
 #ifndef CFIREANTS_REGISTRATION_H
@@ -11,6 +12,7 @@
 
 #include "cfireants/tensor.h"
 #include "cfireants/image.h"
+#include <stdio.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -19,6 +21,13 @@ extern "C" {
 
 /* Global verbosity: 0=silent, 1=summary, 2=per-iteration */
 extern int cfireants_verbose;
+
+/* A stage or backend that lacks an option must stop, not ignore it. */
+static inline int option_unsupported(int requested, const char *option, const char *who) {
+    if (requested)
+        fprintf(stderr, "%s: %s is not supported by this method on this backend\n", who, option);
+    return requested ? -1 : 0;
+}
 
 /* Result from moments registration */
 typedef struct {
@@ -225,6 +234,8 @@ typedef struct {
     float tolerance;
     int max_tolerance_iters;
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    int normalize_borders;     /* 1 = smooth the warp and its gradient without loss at
+                                * the borders, for thin stacks (CPU, WebGPU); 0 = zero pad */
 } greedy_opts_t;
 
 int greedy_register(const image_t *fixed, const image_t *moving,
@@ -273,6 +284,8 @@ typedef struct {
     float tolerance;
     int max_tolerance_iters;
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    int normalize_borders;     /* 1 = smooth the warp and its gradient without loss at
+                                * the borders, for thin stacks (CPU, WebGPU); 0 = zero pad */
 } syn_opts_t;
 
 int syn_register(const image_t *fixed, const image_t *moving,

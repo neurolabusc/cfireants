@@ -2,12 +2,16 @@
 //
 // Single axis per dispatch. Ping-pong between input and output buffers.
 // Kernel weights passed via storage buffer.
+//
+// Modified from upstream cfireants, 2026-12:
+//   option to smooth a warp without loss at the borders
 
 struct Params {
     D: u32, H: u32, W: u32,
     klen: u32,    // kernel length
     axis: u32,    // 0=D, 1=H, 2=W
-    _p0: u32, _p1: u32, _p2: u32,
+    norm_borders: u32, // 1 = divide by the kernel weight inside the grid
+    _p0: u32, _p1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> input: array<f32>;     // [D*H*W*3]
@@ -50,6 +54,15 @@ fn conv1d_dhw3(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
     let dim = get_dim(p.D, p.H, p.W, p.axis);
     let stride = get_stride(p.H, p.W, p.axis);
 
+    var inside = 1.0f;
+    if (p.norm_borders == 1u) {
+        inside = 0.0f;
+        for (var k = 0; k < i32(p.klen); k = k + 1) {
+            let ci = coord + k - r;
+            if (ci >= 0 && ci < dim) { inside += kernel[u32(k)]; }
+        }
+    }
+
     for (var c = 0u; c < 3u; c = c + 1u) {
         var sum = 0.0f;
         for (var k = 0; k < i32(p.klen); k = k + 1) {
@@ -59,6 +72,6 @@ fn conv1d_dhw3(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
                 sum += input[src_idx * 3u + c] * kernel[u32(k)];
             }
         }
-        output[idx * 3u + c] = sum;
+        output[idx * 3u + c] = sum / inside;
     }
 }

@@ -3,6 +3,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
  */
 
 #ifndef CFIREANTS_UTILS_H
@@ -91,6 +92,10 @@ void moving_pyramid_size(int scale, const double fixed_spacing[3],
 
 /* Separable Gaussian blur of a [D,H,W,3] displacement field in place. */
 void cpu_blur_disp_dhw3(float *data, int D, int H, int W, float sigma);
+
+/* The same blur, divided by the part of the kernel that lies inside the grid:
+ * a constant field stays constant up to the border. */
+void cpu_blur_disp_dhw3_norm(float *data, int D, int H, int W, float sigma);
 
 /* WarpAdam step on a [D,H,W,3] displacement field (matches GPU warp_adam):
  * Adam moments -> direction, max-L2 normalize, compositive update, smooth.

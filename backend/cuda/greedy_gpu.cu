@@ -24,6 +24,7 @@
  *   - apply the warp when the last shrink factor is not 1
  *   - refuse single planes
  *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include <cuda_runtime.h>
@@ -71,6 +72,7 @@ int greedy_register_gpu(const image_t *fixed, const image_t *moving,
 {
     if (greedy_result_init(result) != 0) return -1;
     if (image_check_planes(fixed, moving, 0, "greedy_register_gpu") != 0) return -1;
+    if (option_unsupported(opts.normalize_borders, "normalize_borders", "greedy_register_gpu") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];

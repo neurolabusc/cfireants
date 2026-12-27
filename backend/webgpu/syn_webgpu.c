@@ -7,6 +7,7 @@
  * Modified from upstream cfireants, 2026-12:
  *   - apply the warp when the last shrink factor is not 1
  *   - single planes (nz = 1)
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include "webgpu_context.h"
@@ -54,12 +55,12 @@ static void warp_adam_step(WGPUBuffer d_grad, WGPUBuffer d_warp,
                             float lr, float half_res,
                             WGPUBuffer d_grad_kern, int grad_klen,
                             WGPUBuffer d_warp_kern, int warp_klen,
-                            WGPUBuffer d_norm_state) {
+                            WGPUBuffer d_norm_state, int normalize_borders) {
     long n3 = (long)dD*dH*dW*3;
     long sp = (long)dD*dH*dW;
 
     /* Blur gradient */
-    if(grad_klen>0) wgpu_blur_disp_dhw3(d_grad, d_scratch, dD,dH,dW, d_grad_kern, grad_klen);
+    if(grad_klen>0) wgpu_blur_disp_dhw3(d_grad, d_scratch, dD,dH,dW, d_grad_kern, grad_klen, normalize_borders);
 
     (*step_t)++;
     float bc1=1.0f-powf(beta1,(float)*step_t);
@@ -77,7 +78,7 @@ static void warp_adam_step(WGPUBuffer d_grad, WGPUBuffer d_warp,
 
     if(warp_klen>0)
         wgpu_blur_disp_dhw3(d_scratch, d_adir, dD,dH,dW,
-                            d_warp_kern, warp_klen);
+                            d_warp_kern, warp_klen, normalize_borders);
 
     /* Copy the completed compositive update without breaking an outer batch. */
     wgpu_copy_buffer(d_scratch, d_warp, n3*4);
@@ -246,10 +247,10 @@ int syn_register_webgpu(const image_t *fixed, const image_t *moving,
             /* WarpAdam on both warps */
             warp_adam_step(d_gg1,d_fw,d_fea,d_fev,d_ad1,d_scr,dD,dH,dW,
                            &fwd_step,b1,b2,eps,opts.lr,hr,d_gk,gk_len,d_wk,wk_len,
-                           d_norm_state);
+                           d_norm_state,opts.normalize_borders);
             warp_adam_step(d_gg2,d_rv,d_rea,d_rev,d_ad2,d_scr,dD,dH,dW,
                            &rev_step,b1,b2,eps,opts.lr,hr,d_gk,gk_len,d_wk,wk_len,
-                           d_norm_state);
+                           d_norm_state,opts.normalize_borders);
 
             /* Bound retained command resources while still amortizing submit
              * overhead. The loss readback above also flushes every iteration. */

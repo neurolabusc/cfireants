@@ -124,6 +124,10 @@ The fused CC backward (`fused_cc.cu`, `losses.c:cpu_fused_cc_loss`, WebGPU/Metal
 
 - **The saved transform is not the internal warp.** Internally the sampling grid is `affine_grid + disp`, with `disp` in the *moving* image's normalized coordinates and added *after* the affine. `transform_disp_to_mm()` converts it to the ITK/ANTs convention, `moving = A(x + u(x))` in LPS mm, so `u = A⁻¹ · torch2phy_moving · disp` (linear parts). For SyN the internal warp is not `fwd_disp` but `fwd` composed with `inverse(rev)`; `syn_total_disp()` rebuilds it on the CPU from the two exported fields for every backend. The file has intent `VECTOR`: ITK reads `DISPVECT` as RAS and flips x and y.
 
+- **`normalize_borders` is applied after the step, not inside it.** The zero-padded blur is a constant drain on a warp near a border, which in a stack of a few planes is everywhere. The CPU stages call `cpu_warp_adam_step()` with sigma 0 and then `cpu_blur_disp_dhw3_norm()` (the same blur times the inverse of the separable in-grid kernel weight); WebGPU has the `norm_borders` flag in `blur_dhw3.wgsl`. Off by default because it changes every volume a little. CUDA and Metal refuse it through `option_unsupported()`; a new option has to do the same wherever it is not implemented.
+
+- **Do not add code to the optimizer loops without comparing bytes.** `-O3 -ffast-math` lets one more call or branch in `rigid.c` change the rounding of the whole loop, and with it the output. New behavior goes into separate functions; compare the output files of an old and a new build at the same `--threads`.
+
 - **Skullstrip output.** When `--skullstrip` is used, `-o` is the skull-stripped output. Uses `image_skullstrip_save()` which re-loads the original NIfTI at native datatype.
 
 - **Verbosity.** Global `cfireants_verbose` (0=silent, 1=summary, 2=debug). Default 0 for CLI, 2 for test programs. Check before fprintf in registration code.

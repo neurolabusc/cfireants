@@ -17,6 +17,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include "cfireants/registration.h"
@@ -71,6 +72,12 @@ int greedy_register(const image_t *fixed, const image_t *moving,
     tensor_init(&adam_v);
 
     int mD = moving->data.shape[2], mH = moving->data.shape[3], mW = moving->data.shape[4];
+
+    /* With normalized borders the step leaves the warp unsmoothed, and the
+     * normalized blur follows it. */
+    void (*blur_disp)(float *, int, int, int, float) =
+        opts.normalize_borders ? cpu_blur_disp_dhw3_norm : cpu_blur_disp_dhw3;
+    float step_sigma = opts.normalize_borders ? 0 : opts.smooth_warp_sigma;
 
     for (int si = 0; si < opts.n_scales; si++) {
         int scale = opts.scales[si];
@@ -205,11 +212,13 @@ int greedy_register(const image_t *fixed, const image_t *moving,
 
             /* 5-10. Smooth gradient, WarpAdam compositive update, smooth warp */
             float *grad_dhw3 = tensor_data_f32(&grad_grid);
-            cpu_blur_disp_dhw3(grad_dhw3, dD, dH, dW, opts.smooth_grad_sigma);
+            blur_disp(grad_dhw3, dD, dH, dW, opts.smooth_grad_sigma);
             cpu_warp_adam_step(tensor_data_f32(&disp), grad_dhw3,
                                tensor_data_f32(&adam_m), tensor_data_f32(&adam_v),
                                adam_dir, dD, dH, dW, &adam_step_t,
-                               opts.lr, beta1, beta2, eps, opts.smooth_warp_sigma);
+                               opts.lr, beta1, beta2, eps, step_sigma);
+            if (opts.normalize_borders)
+                blur_disp(tensor_data_f32(&disp), dD, dH, dW, opts.smooth_warp_sigma);
 
             if (it % 50 == 0 || it == iters - 1)
                 if (cfireants_verbose >= 2) fprintf(stderr, "    iter %d/%d loss=%.6f\n", it, iters, loss);

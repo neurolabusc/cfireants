@@ -13,6 +13,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include "webgpu_context.h"
@@ -91,11 +92,11 @@ static const char *get_blur_dhw3_wgsl(void) {
 
 void wgpu_blur_disp_dhw3(WGPUBuffer data, WGPUBuffer scratch,
                           int D, int H, int W,
-                          WGPUBuffer kernel_buf, int klen) {
+                          WGPUBuffer kernel_buf, int klen, int normalize) {
     const char *wgsl = get_blur_dhw3_wgsl();
     if (!wgsl) return;
 
-    typedef struct { uint32_t D, H, W, klen, axis, _p0, _p1, _p2; } p_t;
+    typedef struct { uint32_t D, H, W, klen, axis, normalize, _p0, _p1; } p_t;
     int n = D * H * W;
     size_t sz = (size_t)n * 3 * 4;
     size_t ksz = (size_t)klen * 4;
@@ -109,7 +110,7 @@ void wgpu_blur_disp_dhw3(WGPUBuffer data, WGPUBuffer scratch,
             continue;
         }
 
-        p_t p = { D, H, W, klen, axis, 0, 0, 0 };
+        p_t p = { D, H, W, klen, axis, normalize, 0, 0 };
         WGPUBuffer pb = make_params(&p, sizeof(p));
 
         WGPUComputePipeline pl = wgpu_get_pipeline("blur_dhw3", wgsl, "conv1d_dhw3");

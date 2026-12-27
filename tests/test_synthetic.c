@@ -634,6 +634,90 @@ static void test_transform_files(void) {
     remove(ff); remove(wf); remove(af);
 }
 
+/* ------------------------------------------------------------------ */
+/* 4. Thin stacks                                                      */
+/* ------------------------------------------------------------------ */
+
+/* Mean distance (mm) between the found and the true map, all planes, away from
+ * the in-plane borders. Both grids are axial with 1 mm voxels. */
+static double warp_error(const tensor_t *mm, const truth_t *T, int nx, int ny, int nz) {
+    const float *u = tensor_data_f32(mm);
+    double sum = 0; int n = 0;
+    for (int z = 0; z < nz; z++)
+        for (int y = 10; y < ny - 10; y++)
+            for (int x = 10; x < nx - 10; x++) {
+                const float *v = u + (((size_t)z * ny + y) * nx + x) * 3;
+                double p[3] = {x, y, z}, q[3], d2 = 0;
+                truth_map(T, p, q);
+                for (int i = 0; i < 3; i++) d2 += (p[i] + v[i] - q[i]) * (p[i] + v[i] - q[i]);
+                sum += sqrt(d2); n++;
+            }
+    return sum / n;
+}
+
+static void test_thin_stacks(void) {
+    enum { NX = 96, NY = 88 };
+    printf("\n  Thin stacks, in-plane bend of 2.5 mm, %d x %d x planes (mean error, mm):\n", NX, NY);
+    const double sp[3] = {1, 1, 1}, c[3] = {NX / 2.0, NY / 2.0, 0};
+    static const int scales[3] = {4, 2, 1}, iters[3] = {80, 60, 40}, depth[7] = {2, 3, 4, 5, 6, 7, 8};
+    truth_t T;
+    identity_truth(&T, c);
+    T.amp = 2.5; T.flat = 1;
+    char what[96];
+    for (int k = 0; k < 7; k++) {
+        int nz = depth[k];
+        image_t fixed, moving;
+        if (make_image(&fixed, NX, NY, nz, sp, &AXIAL, &T) != 0 ||
+            make_image(&moving, NX, NY, nz, sp, &AXIAL, NULL) != 0) { n_fail++; return; }
+        for (int bk = 0; bk < N_BK; bk++) {
+            if (!have[bk]) continue;
+            if (bk == BK_CUDA || bk == BK_METAL) {   /* must refuse, not ignore it */
+                greedy_opts_t go = {.normalize_borders = 1};
+                syn_opts_t so = {.normalize_borders = 1};
+                greedy_result_t gr;
+                syn_result_t sr;
+                int all = run_greedy(bk, &fixed, &moving, ID44, go, &gr) != 0 &&
+                          run_syn(bk, &fixed, &moving, ID44, so, &sr) != 0;
+                if (k == 0) check(all, BK_NAME[bk], "refuses normalize_borders", all, 1);
+                continue;
+            }
+            for (int method = 0; method < 2; method++) {
+                double err[2] = {1e9, 1e9};
+                int rc = 0;
+                for (int norm = 0; norm < 2; norm++) {
+                    tensor_t disp = {0}, mm = {0};
+                    if (method == 0) {
+                        greedy_result_t r = {0};
+                        greedy_opts_t o = {.n_scales = 3, .scales = scales, .iterations = iters,
+                            .cc_kernel_size = 5, .lr = 0.25f, .smooth_warp_sigma = 0.5f,
+                            .smooth_grad_sigma = 1.0f, .tolerance = 1e-6f, .max_tolerance_iters = 10,
+                            .normalize_borders = norm};
+                        rc = run_greedy(bk, &fixed, &moving, ID44, o, &r);
+                        disp = r.disp;
+                        tensor_free(&r.moved);
+                    } else {
+                        syn_result_t r = {0};
+                        syn_opts_t o = {.n_scales = 3, .scales = scales, .iterations = iters,
+                            .cc_kernel_size = 5, .lr = 0.25f, .smooth_warp_sigma = 0.5f,
+                            .smooth_grad_sigma = 1.0f, .tolerance = 1e-6f, .max_tolerance_iters = 10,
+                            .normalize_borders = norm};
+                        rc = run_syn(bk, &fixed, &moving, ID44, o, &r);
+                        if (rc == 0) syn_total_disp(&r, nz, NY, NX, &disp);
+                        tensor_free(&r.fwd_disp); tensor_free(&r.rev_disp); tensor_free(&r.moved);
+                    }
+                    if (rc == 0 && transform_disp_to_mm(&fixed, &moving, ID44, &disp, &mm) == 0)
+                        err[norm] = warp_error(&mm, &T, NX, NY, nz);
+                    tensor_free(&disp); tensor_free(&mm);
+                }
+                snprintf(what, sizeof(what), "%d planes, %s: %.3f without, with", nz,
+                         method ? "SyN" : "Greedy", err[0]);
+                check(err[1] < 0.3 && err[1] < err[0], BK_NAME[bk], what, err[1], 0.3);
+            }
+        }
+        image_free(&fixed); image_free(&moving);
+    }
+}
+
 int main(void) {
     cfireants_verbose = 0;
     cfireants_init_cpu();
@@ -655,6 +739,7 @@ int main(void) {
     test_planes();
     test_plane_moments();
     test_transform_files();
+    test_thin_stacks();
 
     printf("\n%s\n", n_fail ? "FAILED" : "PASSED");
     cfireants_cleanup();

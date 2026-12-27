@@ -14,6 +14,7 @@
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
  *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
  */
 
 #define CFIREANTS_VERSION "0.1.20260909"
@@ -87,6 +88,7 @@ typedef struct {
     int initial_moving_transform;  /* 0=none, 1=moments */
     int try_identity;              /* 1=also try identity+COM in moments */
     int orientation;               /* moments candidates: 0=rot, 1=antirot, 2=both */
+    int normalize_borders;         /* 1 = no loss at the borders when smoothing a warp */
     const char *init_affine_path;  /* optional: initial 4x4 physical affine from file */
     int verbose;  /* 0=silent (errors only), 1=summary, 2=debug (per-iter) */
 } cli_config_t;
@@ -278,6 +280,11 @@ static void print_usage(const char *prog) {
         "  --no-moments                Skip moments initialization\n"
         "  --init-affine <file>        Load 4x4 physical affine from text file (skips linear stages)\n"
         "\n"
+        "Thin stacks:\n"
+        "  --normalize-borders         Smooth the warp without loss at the borders of the image.\n"
+        "                              Use it for stacks of a few planes, where every plane is\n"
+        "                              close to a border (SyN and Greedy on CPU and WebGPU)\n"
+        "\n"
         "Skull stripping:\n"
         "  --skullstrip <mask.nii.gz>  Brain mask in template/moving space. Warps mask to subject\n"
         "                              space, thresholds at 0.5, applies to fixed image. Preserves\n"
@@ -402,6 +409,16 @@ static int check_options(const cli_config_t *cfg) {
             return -1;
         }
     }
+    if (cfg->normalize_borders) {
+        if (!n_deformable) {
+            fprintf(stderr, "--normalize-borders needs a SyN or Greedy stage\n");
+            return -1;
+        }
+        if (cfg->backend != BACKEND_CPU && cfg->backend != BACKEND_WEBGPU) {
+            fprintf(stderr, "--normalize-borders is only supported with --backend cpu or webgpu\n");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -478,6 +495,8 @@ static int parse_args(int argc, char **argv, cli_config_t *cfg) {
             cfg->initial_moving_transform = 1;
         } else if (strcmp(arg, "--no-moments") == 0) {
             cfg->initial_moving_transform = 0;
+        } else if (strcmp(arg, "--normalize-borders") == 0) {
+            cfg->normalize_borders = 1;
         } else if (strcmp(arg, "--init-affine") == 0) {
             NEED_ARG(); cfg->init_affine_path = argv[++i];
         } else if (strcmp(arg, "--skullstrip") == 0) {
@@ -806,6 +825,7 @@ int main(int argc, char **argv) {
                 .tolerance = s->tolerance,
                 .max_tolerance_iters = s->tolerance_window,
                 .downsample_mode = cfg.downsample_mode,
+                .normalize_borders = cfg.normalize_borders,
             };
             syn_result_t result;
             int rc;
@@ -855,6 +875,7 @@ int main(int argc, char **argv) {
                 .tolerance = s->tolerance,
                 .max_tolerance_iters = s->tolerance_window,
                 .downsample_mode = cfg.downsample_mode,
+                .normalize_borders = cfg.normalize_borders,
             };
             greedy_result_t result;
             int rc;

@@ -22,6 +22,7 @@
  *
  * Modified from upstream cfireants, 2026-12:
  *   - refuse single planes
+ *   - option to smooth a warp without loss at the borders
  */
 
 #import <Foundation/Foundation.h>
@@ -159,6 +160,7 @@ int syn_register_metal(const image_t *fixed, const image_t *moving,
     metal_clear_fatal_error();
     memset(result, 0, sizeof(syn_result_t));
     if (image_check_planes(fixed, moving, 0, "syn_register_metal") != 0) return -1;
+    if (option_unsupported(opts.normalize_borders, "normalize_borders", "syn_register_metal") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];

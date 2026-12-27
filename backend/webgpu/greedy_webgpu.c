@@ -9,6 +9,7 @@
  * Modified from upstream cfireants, 2026-12:
  *   - apply the warp when the last shrink factor is not 1
  *   - single planes (nz = 1)
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include "webgpu_context.h"
@@ -189,7 +190,7 @@ int greedy_register_webgpu(const image_t *fixed, const image_t *moving,
 
             /* Backward — no batch (each dispatch flushes internally) */
             wgpu_grid_sample_3d_bwd(d_gmov, d_md, d_sg, d_gg, 1,1,mdD,mdH,mdW,dD,dH,dW);
-            if(grad_klen>0) wgpu_blur_disp_dhw3(d_gg, d_scratch, dD,dH,dW, d_grad_kern, grad_klen);
+            if(grad_klen>0) wgpu_blur_disp_dhw3(d_gg, d_scratch, dD,dH,dW, d_grad_kern, grad_klen, opts.normalize_borders);
 
             step_t++;
             float bc1=1.0f-powf(beta1,(float)step_t);
@@ -206,7 +207,7 @@ int greedy_register_webgpu(const image_t *fixed, const image_t *moving,
 
             /* Compose + blur + copy (no batch — requires ordered execution) */
             wgpu_fused_compositive_update(d_warp, d_adir, d_adir, dD,dH,dW);
-            if(warp_klen>0) wgpu_blur_disp_dhw3(d_adir, d_scratch, dD,dH,dW, d_warp_kern, warp_klen);
+            if(warp_klen>0) wgpu_blur_disp_dhw3(d_adir, d_scratch, dD,dH,dW, d_warp_kern, warp_klen, opts.normalize_borders);
             wgpu_copy_buffer(d_adir, d_warp, n3 * 4);
 
             if(it%50==0||it==iters-1)

@@ -4,6 +4,7 @@
  * Modified from upstream cfireants, 2026-12:
  *   - single planes (nz = 1)
  *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include "cfireants/utils.h"
@@ -431,6 +432,38 @@ void cpu_blur_disp_dhw3(float *data, int D, int H, int W, float sigma) {
     cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
     memcpy(data, scratch, n3 * sizeof(float));
     free(scratch); free(kern);
+}
+
+/* 1 / (kernel weight inside the grid) for each position along one axis */
+static float *border_gain(int n, const float *kern, int klen) {
+    float *g = (float *)malloc(n * sizeof(float));
+    int r = klen / 2;
+    for (int i = 0; i < n; i++) {
+        float in = 0;
+        for (int k = 0; k < klen; k++)
+            if (i + k - r >= 0 && i + k - r < n) in += kern[k];
+        g[i] = n > 1 ? 1.0f / in : 1.0f;
+    }
+    return g;
+}
+
+void cpu_blur_disp_dhw3_norm(float *data, int D, int H, int W, float sigma) {
+    if (sigma <= 0) return;
+    cpu_blur_disp_dhw3(data, D, H, W, sigma);
+    /* The kernel is separable, so its weight inside the grid is one too */
+    float *kern = NULL; int klen = 0;
+    make_gaussian_kernel(sigma, 2.0f, &kern, &klen);
+    float *gd = border_gain(D, kern, klen), *gh = border_gain(H, kern, klen),
+          *gw = border_gain(W, kern, klen);
+    for (int d = 0; d < D; d++)
+        for (int h = 0; h < H; h++) {
+            float *q = data + ((size_t)d * H + h) * W * 3, g = gd[d] * gh[h];
+            for (int w = 0; w < W; w++, q += 3) {
+                float k = g * gw[w];
+                q[0] *= k; q[1] *= k; q[2] *= k;
+            }
+        }
+    free(gd); free(gh); free(gw); free(kern);
 }
 
 typedef struct {

@@ -121,6 +121,7 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 | `--affine` | Preset: Rigid + Affine |
 | `--syn` | Preset: Rigid + Affine + SyN (default) |
 | `--greedy` | Preset: Rigid + Affine + Greedy |
+| `--normalize-borders` | Smooth the warp without loss at the borders, for [thin stacks](#thin-stacks) (CPU, WebGPU) |
 | `-v [level]` | Verbosity: 0=silent (default), 1=summary, 2=per-iteration |
 | `--version` | Print version and exit |
 | `--skullstrip <mask>` | Brain mask in template space — warps to subject, applies threshold |
@@ -165,6 +166,20 @@ cfireants_reg -f slice_a.nii.gz -m slice_b.nii.gz --greedy -o wslice_b.nii.gz
 
 The distance between the two planes is ignored. A plane against a volume, and planes on the
 CUDA and Metal backends, stop with a message. Stacks of 2 to 7 planes run as volumes, as before.
+
+### Thin stacks
+
+Smoothing treats everything outside the image as "no movement". In a stack of a few planes every
+plane is close to a border, so each iteration shrinks the warp. `--normalize-borders` divides the
+smoothing of the warp and of its gradient by the part of the kernel that lies inside the image:
+
+```bash
+cfireants_reg -f stack_a.nii.gz -m stack_b.nii.gz --greedy --normalize-borders -o wstack_b.nii.gz
+```
+
+On made-up stacks with a known bend of 2.5 mm the mean error of Greedy falls from 1.98 to 0.08 mm
+with 2 planes and from 0.55 to 0.06 mm with 8 (`test_synthetic`). It is off by default; SyN and
+Greedy on CPU and WebGPU have it, other combinations stop with a message.
 
 ### Skull stripping
 
