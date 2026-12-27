@@ -12,6 +12,9 @@
  *   p_var = max(conv(pred², kernel)   - p_sum², smooth_dr)
  *   ncc = (cross² + smooth_nr) / (t_var * p_var + smooth_dr)
  *   loss = -mean(ncc)
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
  */
 
 #include "cfireants/losses.h"
@@ -92,12 +95,14 @@ static void box_filter_axis(const float *in, float *out,
 }
 
 /* Full separable 3D box filter (rectangular kernel, normalized).
- * Uses two temporary buffers for in-place operation. */
+ * Uses two temporary buffers for in-place operation.
+ * A single plane (D == 1) has no neighbors along D, so its window is ks x ks:
+ * filtering that axis would divide by ks for voxels that do not exist. */
 static void separable_box_filter_3d(const float *in, float *out,
                                     int D, int H, int W, int ks,
                                     float *tmp) {
     /* axis 0 (D): in -> tmp */
-    box_filter_axis(in, tmp, D, H, W, ks, 0);
+    box_filter_axis(in, tmp, D, H, W, D == 1 ? 1 : ks, 0);
     /* axis 1 (H): tmp -> out */
     box_filter_axis(tmp, out, D, H, W, ks, 1);
     /* axis 2 (W): out -> tmp, then copy back */
@@ -289,7 +294,7 @@ int cpu_fused_cc_loss(const tensor_t *pred, const tensor_t *target,
                        tensor_t *grad_pred, tensor_t *grad_target) {
     int D = pred->shape[2], H = pred->shape[3], W = pred->shape[4];
     size_t n = (size_t)D * H * W;
-    int kv = kernel_size * kernel_size * kernel_size;
+    int kv = kernel_size * kernel_size * (D == 1 ? 1 : kernel_size);
     float nr = 1e-5f, dr = 1e-5f;
 
     const float *I = tensor_data_f32(pred);

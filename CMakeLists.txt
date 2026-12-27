@@ -1,3 +1,4 @@
+# Modified from upstream cfireants, 2026-12: src/plane.c, src/transform.c, src/mask.c and test_synthetic added
 cmake_minimum_required(VERSION 3.18)
 project(cfireants C)
 
@@ -35,6 +36,9 @@ add_library(cfireants STATIC
     src/tensor.c
     src/nifti_io.c
     src/image.c
+    src/plane.c
+    src/transform.c
+    src/mask.c
     src/interpolator.c
     src/losses.c
     src/utils.c
@@ -413,6 +417,12 @@ add_executable(test_backend_parity tests/test_backend_parity.c
     src/registration/affine.c src/registration/greedy.c src/registration/syn.c)
 target_link_libraries(test_backend_parity cfireants cfireants_gpu)
 
+# Made-up images with a known transform; needs no data files
+add_executable(test_synthetic tests/test_synthetic.c
+    src/registration/moments.c src/registration/rigid.c
+    src/registration/affine.c src/registration/greedy.c src/registration/syn.c)
+target_link_libraries(test_synthetic cfireants cfireants_gpu)
+
 add_executable(test_cc_compare tests/test_cc_compare.c)
 target_link_libraries(test_cc_compare cfireants cfireants_gpu)
 
@@ -422,7 +432,7 @@ target_link_libraries(test_cc_compare_py cfireants cfireants_gpu)
 # Dataset paths are repo-root relative. CUDA-only and long full-dataset
 # validation programs are built but not registered.
 enable_testing()
-foreach(t test_phase2 test_phase3 test_phase4 test_phase5 test_phase6 test_backend_parity)
+foreach(t test_phase2 test_phase3 test_phase4 test_phase5 test_phase6 test_synthetic test_backend_parity)
     add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 set_tests_properties(test_backend_parity PROPERTIES SKIP_RETURN_CODE 77)

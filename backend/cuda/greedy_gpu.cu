@@ -19,6 +19,13 @@
  *         - Compose: warp_new = adam_dir + grid_sample(warp, identity + adam_dir)
  *         - Smooth: warp_new = blur(warp_new)
  *         - warp = warp_new
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - apply the warp when the last shrink factor is not 1
+ *   - refuse single planes
+ *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #include <cuda_runtime.h>
@@ -65,6 +72,9 @@ int greedy_register_gpu(const image_t *fixed, const image_t *moving,
                         greedy_opts_t opts, greedy_result_t *result)
 {
     if (greedy_result_init(result) != 0) return -1;
+    if (image_check_planes(fixed, moving, 0, "greedy_register_gpu") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "greedy_register_gpu") != 0) return -1;
+    if (option_unsupported(opts.normalize_borders, "normalize_borders", "greedy_register_gpu") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD = fixed->data.shape[2], fH = fixed->data.shape[3], fW = fixed->data.shape[4];
@@ -327,11 +337,24 @@ int greedy_register_gpu(const image_t *fixed, const image_t *moving,
         cudaMalloc(&d_base, n3*sizeof(float));
         cuda_affine_grid_3d(d_aff, d_base, 1, fD, fH, fW);
 
-        /* If warp exists and matches full res, use it; otherwise identity */
+        /* Affine grid plus warp */
         cudaMalloc(&d_sg, n3*sizeof(float));
         if (d_warp && prev_dD == fD && prev_dH == fH && prev_dW == fW) {
             int blocks = (n3 + BLK - 1) / BLK;
             cuda_vec_add(d_sg, d_base, d_warp, n3);
+        } else if (d_warp) {
+            /* Last shrink factor was not 1: bring the warp to the full grid
+             * first. Skipping it here returned the affine-only image. */
+            int ps = prev_dD * prev_dH * prev_dW;
+            float *d_t1, *d_t2, *d_full;
+            cudaMalloc(&d_t1, (long)ps * 3 * sizeof(float));
+            cudaMalloc(&d_t2, n3 * sizeof(float));
+            cudaMalloc(&d_full, n3 * sizeof(float));
+            cuda_permute_dhw3_to_3dhw(d_warp, d_t1, ps);
+            cuda_trilinear_resize(d_t1, d_t2, 1, 3, prev_dD, prev_dH, prev_dW, fD, fH, fW, 1);
+            cuda_permute_3dhw_to_dhw3(d_t2, d_full, fSpatial);
+            cuda_vec_add(d_sg, d_base, d_full, n3);
+            cudaFree(d_t1); cudaFree(d_t2); cudaFree(d_full);
         } else {
             cudaMemcpy(d_sg, d_base, n3*sizeof(float), cudaMemcpyDeviceToDevice);
         }
@@ -350,6 +373,14 @@ int greedy_register_gpu(const image_t *fixed, const image_t *moving,
         }
 
         cudaFree(d_base); cudaFree(d_sg); cudaFree(d_moved_full);
+    }
+
+    /* Export the warp on the last level's grid, as the other backends do */
+    if (d_warp) {
+        int shape[5] = {1, prev_dD, prev_dH, prev_dW, 3};
+        if (tensor_alloc(&result->disp, 5, shape, DTYPE_FLOAT32, DEVICE_CPU) == 0)
+            cudaMemcpy(result->disp.data, d_warp, result->disp.numel * sizeof(float),
+                       cudaMemcpyDeviceToHost);
     }
 
     /* Cleanup */

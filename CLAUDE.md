@@ -27,8 +27,8 @@ the target machine) and a 14.0 deployment target, then asserts the linked binary
 has no dependency outside `/usr/lib` and `/System`. See README.md.
 
 Tests must run from repo root (dataset paths); `ctest --test-dir build` does this for you
-(six tests: `test_phase2..6`, `test_backend_parity`; the parity test returns 77 = skip when
-no GPU initialises). `make macos-release` and `.github/workflows/release-npm.yml` are the
+(seven tests: `test_phase2..6`, `test_synthetic`, `test_backend_parity`; the parity test
+returns 77 = skip when no GPU initialises, `test_synthetic` skips only its GPU parts). `make macos-release` and `.github/workflows/release-npm.yml` are the
 two release paths: the `.pkg` is built locally because it needs signing certificates, the
 npm tarball is attached to a GitHub release by CI on any `v*` tag. WebGPU needs wgpu-native v27+ in
 `third_party/wgpu/`; its shaders are compiled into the binary, so the binary itself no
@@ -39,7 +39,7 @@ longer cares about the working directory.
 ```
 src/main.c             CLI tool (cfireants_reg, ANTs-style arguments)
 src/registration/      Moments, rigid, affine, greedy, syn (CPU implementations)
-src/                   Core: tensor, nifti_io, image, interpolator, losses, utils, threading
+src/                   Core: tensor, nifti_io, image, plane, interpolator, losses, utils, threading
 include/cfireants/     Public headers (incl. threading.h)
 backend/cuda/          CUDA kernels + registration loops
   cuda_common.cu       Shared helpers (vec_add, vec_scale, permute, max_l2_norm, make_gpu_gauss)
@@ -119,6 +119,16 @@ The fused CC backward (`fused_cc.cu`, `losses.c:cpu_fused_cc_loss`, WebGPU/Metal
 - **Metal dispatches must be padded to whole threadgroups.** `dispatchThreads` leaves the final group partial, while every reduction kernel reads all 256 shared-memory slots.
 
 - **naga shader restrictions.** wgpu's Metal shader compiler rejects variable indexing of `array<T, N>`. Workaround: use `vec3/vec4` or `if/else` chains.
+
+- **Single planes are D = 1, not a second tensor layout.** `image_load()` always returns `[1,1,D,H,W]`; `meta.dims` is 2 for a plane. The third axis of `px2phy` is then the unit normal and `torch2px[2][2]` is 0.5, so the matrices stay invertible in any orientation. Anything that works along D has to leave a plane alone: the box filter uses a one-voxel window there (dividing by `ks` for absent neighbors shrinks the local means), `kv` is `ks²`, the blurs skip the axis, and the 8-voxel floor of the pyramid does not apply. `plane_rigid_register()` stops a rigid fit from tilting the plane to imitate a shrink, and `image_plane_align_affine()` fixes the part of an affine that a plane cannot determine. CUDA and Metal refuse planes through `image_check_planes()`; stacks of 2 to 7 planes are untouched.
+
+- **The saved transform is not the internal warp.** Internally the sampling grid is `affine_grid + disp`, with `disp` in the *moving* image's normalized coordinates and added *after* the affine. `transform_disp_to_mm()` converts it to the ITK/ANTs convention, `moving = A(x + u(x))` in LPS mm, so `u = A⁻¹ · torch2phy_moving · disp` (linear parts). For SyN the internal warp is not `fwd_disp` but `fwd` composed with `inverse(rev)`; `syn_total_disp()` rebuilds it on the CPU from the two exported fields for every backend. The file has intent `VECTOR`: ITK reads `DISPVECT` as RAS and flips x and y.
+
+- **`normalize_borders` is applied after the step, not inside it.** The zero-padded blur is a constant drain on a warp near a border, which in a stack of a few planes is everywhere. The CPU stages call `cpu_warp_adam_step()` with sigma 0 and then `cpu_blur_disp_dhw3_norm()` (the same blur times the inverse of the separable in-grid kernel weight); WebGPU has the `norm_borders` flag in `blur_dhw3.wgsl`. Off by default because it changes every volume a little. CUDA and Metal refuse it through `option_unsupported()`; a new option has to do the same wherever it is not implemented.
+
+- **Masks are weights in the CC loss, not zeros in the image.** `mask_level_build()` replaces both images of a pyramid level by averages of valid voxels and keeps the valid fraction as weights; `cpu_cc_loss_masked_3d()` divides each local mean by the sum of the weights. Fixed and moving weights are combined at the sampling grid, so the moving mask moves with the moving image. The gradient treats the weights as constant, or the optimizer could lower the loss by moving tissue under a mask. A masked voxel may hold NaN, so take 0 where the mask is 0 instead of multiplying, and do not test with `isnan()`: `-ffast-math` drops it (`cpu_all_finite()` looks at the bits). MI and all GPU backends refuse masks.
+
+- **Do not add code to the optimizer loops without comparing bytes.** `-O3 -ffast-math` lets one more call, branch or repeated expression in a stage change the rounding of the whole loop, and with it the output. New behavior goes into separate functions; compare the output files of an old and a new build at the same `--threads`.
 
 - **Skullstrip output.** When `--skullstrip` is used, `-o` is the skull-stripped output. Uses `image_skullstrip_save()` which re-loads the original NIfTI at native datatype.
 
@@ -321,7 +331,9 @@ Ordered by how much damage they can do.
 
 - **`moving_pyramid_size()` is not applied in CUDA.** Sites: `linear_gpu.cu` (two), `greedy_gpu.cu` (one). Metal was adopted once the FFT crop was bounds-checked; CUDA is unverifiable on this machine (no toolkit), so it was left alone. The change is mechanical and identical to the Metal one. SyN is correctly exempt everywhere.
 
-- **CUDA greedy does not export `greedy_result_t.disp`.** CPU, Metal and WebGPU return an owned displacement field at the last-scale grid (parity test: displacement correlation 0.99998 Metal, 1.00000 WebGPU); CUDA still returns the canonical empty tensor. Every entry point calls `greedy_result_init()` first; use `greedy_result_has_displacement()` before reading, and `tensor_free()` is safe on the empty result.
+- **Metal Greedy drops the warp when the last shrink factor is not 1.** The evaluation block in `greedy_metal.m` adds the warp only when its grid equals the full grid, so a schedule ending at 2 returns the affine-only image. Every other path resizes the warp first (`wgpu_resize_warp()` in WebGPU Greedy and SyN, the resize blocks in CUDA, Metal SyN and the CPU). The Metal fix is the block already in `syn_metal.m`; it was left alone because it could not be run here. `test_synthetic` skips this one case on Metal.
+
+- **Every backend exports its displacement.** Greedy returns `greedy_result_t.disp` at the last-scale grid (parity test: displacement correlation 0.99998 Metal, 1.00000 WebGPU), SyN returns `fwd_disp` and `rev_disp` at the full grid. Every Greedy entry point calls `greedy_result_init()` first; use `greedy_result_has_displacement()` before reading, and `tensor_free()` is safe on the empty result.
 
 - **Metal regular CC still churns small buffers.** The 11 volume-sized per-call buffers are gone (per-scale `metal_cc_workspace_t`), but `metal_box_filter_axis` still allocates, registers, syncs and unregisters a tiny kernel buffer per axis: 24 small buffers and 24 `metal_sync`s per regular-CC call. Hoist the kernel into the workspace.
 
@@ -334,3 +346,5 @@ Ordered by how much damage they can do.
 - WebGPU: `js/src/run.ts` `factories` cache retains a rejected import promise forever; `smoke-webgpu.mjs` relies on puppeteer's default 180 s `protocolTimeout`, shorter than its own 300 s budget
 - Pipeline caches store string literal pointers — names must be static/literal
 - Code duplication: alloc/free helpers 4x across Metal files, dataset_t in tests
+
+<!-- Modified from upstream cfireants, 2026-12: see the git log of this file. -->

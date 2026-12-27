@@ -6,6 +6,10 @@
  * to CPU for the Adam update.
  *
  * FFT downsample uses the kissfft CPU fallback.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
+ *   - masks for missing tissue
  */
 
 #include "webgpu_context.h"
@@ -74,9 +78,9 @@ static int linear_webgpu_abort(const char *stage, const char *message) {
 /* GPU rigid registration (WebGPU)                                     */
 /* ------------------------------------------------------------------ */
 
-int rigid_register_webgpu(const image_t *fixed, const image_t *moving,
-                           const moments_result_t *moments_init,
-                           rigid_opts_t opts, rigid_result_t *result)
+static int rigid_optimize_webgpu(const image_t *fixed, const image_t *moving,
+                                 const moments_result_t *moments_init,
+                                 rigid_opts_t opts, rigid_result_t *result)
 {
     wgpu_clear_fatal_error();
     memset(result, 0, sizeof(rigid_result_t));
@@ -130,7 +134,7 @@ int rigid_register_webgpu(const image_t *fixed, const image_t *moving,
         int dD = (scale > 1) ? fD/scale : fD;
         int dH = (scale > 1) ? fH/scale : fH;
         int dW = (scale > 1) ? fW/scale : fW;
-        if (dD < 8) dD = 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
+        if (dD < 8) dD = (fD == 1) ? 1 : 8; if (dH < 8) dH = 8; if (dW < 8) dW = 8;
         if (scale == 1) { dD = fD; dH = fH; dW = fW; }
 
         int mdD, mdH, mdW;
@@ -373,6 +377,20 @@ int rigid_register_webgpu(const image_t *fixed, const image_t *moving,
     return 0;
 }
 
+int rigid_register_webgpu(const image_t *fixed, const image_t *moving,
+                           const moments_result_t *moments_init,
+                           rigid_opts_t opts, rigid_result_t *result)
+{
+    if (image_check_planes(fixed, moving, 1, "rigid_register_webgpu") != 0) {
+        memset(result, 0, sizeof(rigid_result_t));
+        return -1;
+    }
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "rigid_register_webgpu") != 0) return -1;
+    if (image_is_plane(fixed))
+        return plane_rigid_register(rigid_optimize_webgpu, fixed, moving, moments_init, opts, result);
+    return rigid_optimize_webgpu(fixed, moving, moments_init, opts, result);
+}
+
 /* ------------------------------------------------------------------ */
 /* GPU affine registration (WebGPU)                                    */
 /* ------------------------------------------------------------------ */
@@ -383,6 +401,8 @@ int affine_register_webgpu(const image_t *fixed, const image_t *moving,
 {
     wgpu_clear_fatal_error();
     memset(result, 0, sizeof(affine_result_t));
+    if (image_check_planes(fixed, moving, 1, "affine_register_webgpu") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "affine_register_webgpu") != 0) return -1;
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];
     int mD=moving->data.shape[2], mH=moving->data.shape[3], mW=moving->data.shape[4];
@@ -419,7 +439,7 @@ int affine_register_webgpu(const image_t *fixed, const image_t *moving,
     for (int si = 0; si < opts.n_scales; si++) {
         int scale = opts.scales[si], iters = opts.iterations[si];
         int dD=(scale>1)?fD/scale:fD, dH=(scale>1)?fH/scale:fH, dW=(scale>1)?fW/scale:fW;
-        if(dD<8)dD=8;if(dH<8)dH=8;if(dW<8)dW=8;if(scale==1){dD=fD;dH=fH;dW=fW;}
+        if(dD<8)dD=(fD==1)?1:8;if(dH<8)dH=8;if(dW<8)dW=8;if(scale==1){dD=fD;dH=fH;dW=fW;}
         int mdD, mdH, mdW;
         moving_pyramid_size(scale, fixed->meta.spacing, moving->meta.spacing,
                             mD, mH, mW, &mdD, &mdH, &mdW);
@@ -540,6 +560,7 @@ int affine_register_webgpu(const image_t *fixed, const image_t *moving,
         result->affine_mat[i][3]=A[i][3]+center[i];
         for(int j=0;j<3;j++) result->affine_mat[i][3]-=A[i][j]*center[j];
     }
+    image_plane_align_affine(fixed, moving, result->affine_mat);
 
     /* Evaluate NCC at full res */
     {

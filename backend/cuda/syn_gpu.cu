@@ -19,6 +19,12 @@
  *
  * For evaluation: forward warp only (full warp composition with inverse
  * would require iterative inversion, deferred for now).
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - refuse single planes
+ *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #include <cuda_runtime.h>
@@ -112,6 +118,9 @@ int syn_register_gpu(const image_t *fixed, const image_t *moving,
                      syn_opts_t opts, syn_result_t *result)
 {
     memset(result, 0, sizeof(syn_result_t));
+    if (image_check_planes(fixed, moving, 0, "syn_register_gpu") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "syn_register_gpu") != 0) return -1;
+    if (option_unsupported(opts.normalize_borders, "normalize_borders", "syn_register_gpu") != 0) return -1;
     memcpy(result->affine_44, init_affine_44, 16 * sizeof(float));
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];
@@ -420,6 +429,13 @@ int syn_register_gpu(const image_t *fixed, const image_t *moving,
         int shape[5] = {1, 1, fD, fH, fW};
         tensor_alloc(&result->moved, 5, shape, DTYPE_FLOAT32, DEVICE_CPU);
         cudaMemcpy(result->moved.data, d_moved_full, fSpatial * sizeof(float), cudaMemcpyDeviceToHost);
+
+        /* Export both warps on the full grid, as the other backends do */
+        int dshape[5] = {1, fD, fH, fW, 3};
+        if (tensor_alloc(&result->fwd_disp, 5, dshape, DTYPE_FLOAT32, DEVICE_CPU) == 0)
+            cudaMemcpy(result->fwd_disp.data, d_fwd_full, n3 * sizeof(float), cudaMemcpyDeviceToHost);
+        if (tensor_alloc(&result->rev_disp, 5, dshape, DTYPE_FLOAT32, DEVICE_CPU) == 0)
+            cudaMemcpy(result->rev_disp.data, d_rev_full, n3 * sizeof(float), cudaMemcpyDeviceToHost);
 
         if (d_fwd_full != d_fwd_warp) cudaFree(d_fwd_full);
         if (d_rev_full != d_rev_warp) cudaFree(d_rev_full);

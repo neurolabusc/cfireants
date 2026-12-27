@@ -1,5 +1,10 @@
 /*
  * utils.c - Gaussian blur, Adam optimizer, trilinear resize (CPU)
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
+ *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
  */
 
 #include "cfireants/utils.h"
@@ -141,7 +146,8 @@ int cpu_gaussian_blur_3d(const tensor_t *input, tensor_t *output,
             float *dst = out + (b * C + c) * spatial;
 
             /* Separable: D -> tmp, H -> dst, W -> tmp, copy back */
-            conv1d_axis(src, tmp, D, H, W, kernel, klen, 0);
+            if (D == 1) memcpy(tmp, src, spatial * sizeof(float));
+            else conv1d_axis(src, tmp, D, H, W, kernel, klen, 0);
             conv1d_axis(tmp, dst, D, H, W, kernel, klen, 1);
             conv1d_axis(dst, tmp, D, H, W, kernel, klen, 2);
             memcpy(dst, tmp, spatial * sizeof(float));
@@ -166,6 +172,7 @@ void cpu_blur_volume(float *data, int D, int H, int W,
 
     for (int axis = 0; axis < 3; axis++) {
         if (sigmas[axis] <= 0) continue;
+        if (axis == 0 && D == 1) continue;   /* a single plane has no depth to blur */
         float *kernel = NULL;
         int klen = 0;
         make_gaussian_kernel(sigmas[axis], truncated, &kernel, &klen);
@@ -417,13 +424,46 @@ void cpu_blur_disp_dhw3(float *data, int D, int H, int W, float sigma) {
     float *kern = NULL; int klen = 0;
     make_gaussian_kernel(sigma, 2.0f, &kern, &klen);
     blur_disp_context_t c = {data, kern, scratch, D, H, W, klen, 0};
-    cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
+    if (D == 1) memcpy(scratch, data, n3 * sizeof(float));   /* no depth to smooth */
+    else cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
     c.in = scratch; c.out = data; c.axis = 1;
     cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
     c.in = data; c.out = scratch; c.axis = 2;
     cfireants_parallel_for(spatial, 4096, blur_disp_range, &c);
     memcpy(data, scratch, n3 * sizeof(float));
     free(scratch); free(kern);
+}
+
+/* 1 / (kernel weight inside the grid) for each position along one axis */
+static float *border_gain(int n, const float *kern, int klen) {
+    float *g = (float *)malloc(n * sizeof(float));
+    int r = klen / 2;
+    for (int i = 0; i < n; i++) {
+        float in = 0;
+        for (int k = 0; k < klen; k++)
+            if (i + k - r >= 0 && i + k - r < n) in += kern[k];
+        g[i] = n > 1 ? 1.0f / in : 1.0f;
+    }
+    return g;
+}
+
+void cpu_blur_disp_dhw3_norm(float *data, int D, int H, int W, float sigma) {
+    if (sigma <= 0) return;
+    cpu_blur_disp_dhw3(data, D, H, W, sigma);
+    /* The kernel is separable, so its weight inside the grid is one too */
+    float *kern = NULL; int klen = 0;
+    make_gaussian_kernel(sigma, 2.0f, &kern, &klen);
+    float *gd = border_gain(D, kern, klen), *gh = border_gain(H, kern, klen),
+          *gw = border_gain(W, kern, klen);
+    for (int d = 0; d < D; d++)
+        for (int h = 0; h < H; h++) {
+            float *q = data + ((size_t)d * H + h) * W * 3, g = gd[d] * gh[h];
+            for (int w = 0; w < W; w++, q += 3) {
+                float k = g * gw[w];
+                q[0] *= k; q[1] *= k; q[2] *= k;
+            }
+        }
+    free(gd); free(gh); free(gw); free(kern);
 }
 
 typedef struct {
@@ -502,4 +542,61 @@ void cpu_warp_inverse(const float *u, float *inv, int D, int H, int W, int n_ite
         memcpy(inv, tmp, n3 * sizeof(float));
     }
     free(tmp);
+}
+
+void cpu_compose_disp(const float *fwd, float *inv, int D, int H, int W) {
+    disp_sample_context_t c = {fwd, inv, inv, D, H, W, 1};
+    cfireants_parallel_for((size_t)D * H * W, 4096, disp_sample_range, &c);
+}
+
+/* ------------------------------------------------------------------ */
+/* Displacement field resize                                           */
+/* ------------------------------------------------------------------ */
+
+/* Helper: permute [1,D,H,W,3] <-> [1,3,D,H,W] */
+static void permute_dhw3_to_3dhw(const float *src, float *dst,
+                                  int D, int H, int W) {
+    for (int d = 0; d < D; d++)
+        for (int h = 0; h < H; h++)
+            for (int w = 0; w < W; w++)
+                for (int c = 0; c < 3; c++)
+                    dst[((size_t)c*D+d)*H*W + h*W + w] =
+                        src[((size_t)d*H+h)*W*3 + w*3 + c];
+}
+
+static void permute_3dhw_to_dhw3(const float *src, float *dst,
+                                  int D, int H, int W) {
+    for (int d = 0; d < D; d++)
+        for (int h = 0; h < H; h++)
+            for (int w = 0; w < W; w++)
+                for (int c = 0; c < 3; c++)
+                    dst[((size_t)d*H+h)*W*3 + w*3 + c] =
+                        src[((size_t)c*D+d)*H*W + h*W + w];
+}
+
+int cpu_resize_disp(const tensor_t *in, tensor_t *out, int nD, int nH, int nW) {
+    int oD = in->shape[1], oH = in->shape[2], oW = in->shape[3];
+    tensor_t img;
+    int is[5] = {1, 3, oD, oH, oW};
+    tensor_alloc(&img, 5, is, DTYPE_FLOAT32, DEVICE_CPU);
+    permute_dhw3_to_3dhw(tensor_data_f32(in), tensor_data_f32(&img), oD, oH, oW);
+    tensor_t resized;
+    int rs[5] = {1, 3, nD, nH, nW};
+    tensor_alloc(&resized, 5, rs, DTYPE_FLOAT32, DEVICE_CPU);
+    cpu_trilinear_resize(&img, &resized, 1);
+    tensor_free(&img);
+    int os[5] = {1, nD, nH, nW, 3};
+    tensor_alloc(out, 5, os, DTYPE_FLOAT32, DEVICE_CPU);
+    permute_3dhw_to_dhw3(tensor_data_f32(&resized), tensor_data_f32(out), nD, nH, nW);
+    tensor_free(&resized);
+    return 0;
+}
+
+int cpu_all_finite(const float *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, &v[i], sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) return 0;
+    }
+    return 1;
 }

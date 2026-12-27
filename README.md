@@ -109,6 +109,8 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 | `-f, --fixed <file>` | Fixed (stationary) NIfTI image |
 | `-m, --moving <file>` | Moving image to register |
 | `-o, --output <file>` | Output NIfTI filename (default: `output.nii.gz`) |
+| `--output-affine <file>` | Also write the affine (see [Output](#output)) |
+| `--output-warp <file>` | Also write the displacement field (CPU, WebGPU, CUDA; see [Output](#output)) |
 | `--backend <name>` | `cpu`, `metal`, `webgpu`, `cuda` (default: best available) |
 | `--trilinear` | Use blur + trilinear downsampling (default and shared by every backend) |
 | `--fft` | Use FFT downsampling on a GPU backend; CPU reports that it will remain trilinear |
@@ -119,6 +121,8 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 | `--affine` | Preset: Rigid + Affine |
 | `--syn` | Preset: Rigid + Affine + SyN (default) |
 | `--greedy` | Preset: Rigid + Affine + Greedy |
+| `--fixed-mask <file>` / `--moving-mask <file>` | Voxels that hold data, for [missing tissue](#missing-tissue) (CPU, CC only) |
+| `--normalize-borders` | Smooth the warp without loss at the borders, for [thin stacks](#thin-stacks) (CPU, WebGPU) |
 | `-v [level]` | Verbosity: 0=silent (default), 1=summary, 2=per-iteration |
 | `--version` | Print version and exit |
 | `--skullstrip <mask>` | Brain mask in template space — warps to subject, applies threshold |
@@ -136,6 +140,64 @@ cfireants_reg -f fixed.nii.gz -m moving.nii.gz \
 ### Output
 
 - `-o <file>` — Moving image resampled into fixed space (registration mode), or skull-stripped fixed image (when `--skullstrip` used)
+
+- `--output-affine <file>` — The affine as 4x4 text. `--init-affine` reads it back
+- `--output-warp <file>` — The displacement field of the last SyN or Greedy stage as a NIfTI vector
+  image (`nx, ny, nz, 1, 3`) on the fixed grid
+
+Both files use the ITK/ANTs convention. They map a point `x` of the fixed image to the point of
+the moving image that belongs there, in physical space (**LPS**, mm):
+
+```
+moving point = A · (x + warp(x))
+```
+
+The affine is applied after the displacement, as in `antsApplyTransforms -t warp -t affine`. NIfTI
+headers are RAS: negate x and y of a header coordinate before using these files. The displacement
+field is written as a NIfTI `VECTOR`, which ITK reads without a change of sign.
+
+### Single planes
+
+Two images with one plane each (`nz` = 1, or a 2-D NIfTI file) register in the plane, at any
+orientation in space, on the CPU and WebGPU backends:
+
+```bash
+cfireants_reg -f slice_a.nii.gz -m slice_b.nii.gz --greedy -o wslice_b.nii.gz
+```
+
+The distance between the two planes is ignored. A plane against a volume, and planes on the
+CUDA and Metal backends, stop with a message. Stacks of 2 to 7 planes run as volumes, as before.
+
+### Thin stacks
+
+Smoothing treats everything outside the image as "no movement". In a stack of a few planes every
+plane is close to a border, so each iteration shrinks the warp. `--normalize-borders` divides the
+smoothing of the warp and of its gradient by the part of the kernel that lies inside the image:
+
+```bash
+cfireants_reg -f stack_a.nii.gz -m stack_b.nii.gz --greedy --normalize-borders -o wstack_b.nii.gz
+```
+
+On made-up stacks with a known bend of 2.5 mm the mean error of Greedy falls from 1.98 to 0.08 mm
+with 2 planes and from 0.55 to 0.06 mm with 8 (`test_synthetic`). It is off by default; SyN and
+Greedy on CPU and WebGPU have it, other combinations stop with a message.
+
+### Missing tissue
+
+Tears and gaps are stored as 0 and count as tissue, so the warp follows their edges. A mask marks
+the voxels that hold data (above 0.5), on the grid of its own image:
+
+```bash
+cfireants_reg -f slice_a.nii.gz -m slice_b.nii.gz --backend cpu \
+  --fixed-mask valid_a.nii.gz --moving-mask valid_b.nii.gz \
+  --transform Affine --metric 'CC[5]' --transform Greedy -o wslice_b.nii.gz
+```
+
+Masked voxels take no part in the pyramid, the local means and the loss, and neither does what
+lies outside the moving image. In a gap the warp is filled in by smoothing from its edges. Each
+mask can be used alone. Rigid, Affine, SyN and Greedy on the CPU backend have masks, with the CC
+metric; MI and the GPU backends stop with a message. Note that the presets use MI for the linear
+stages. A mask of another size than its image is an error. The output image is not masked.
 
 ### Skull stripping
 
@@ -276,3 +338,5 @@ See [validate/README.md](validate/README.md) for expected NCC values, timing, an
 FireANTs License version 1.0 — see [`LICENSE`](LICENSE). This is a derivative work: no
 FireANTs source is carried over, and it is not endorsed by the FireANTs authors. If you
 publish work using it, cite the FireANTs paper.
+
+<!-- Modified from upstream cfireants, 2026-12: see the git log of this file. -->

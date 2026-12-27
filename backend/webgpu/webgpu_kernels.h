@@ -6,6 +6,10 @@
  * and by the backend_ops_t implementations.
  *
  * All functions operate on WGPUBuffer handles directly.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - add wgpu_resize_warp()
+ *   - option to smooth a warp without loss at the borders
  */
 
 #ifndef CFIREANTS_WEBGPU_KERNELS_H
@@ -119,6 +123,13 @@ WGPUBuffer wgpu_downsample_image(WGPUBuffer src, int iD, int iH, int iW,
 void wgpu_blur_volume(WGPUBuffer data, int D, int H, int W,
                        float sigma_d, float sigma_h, float sigma_w);
 
+/* --- Resize a [D,H,W,3] displacement field --- */
+
+/* Trilinear, align_corners. Returns a new buffer on the target grid, or NULL on
+ * failure; the caller keeps ownership of `warp`. */
+WGPUBuffer wgpu_resize_warp(WGPUBuffer warp, int iD, int iH, int iW,
+                            int oD, int oH, int oW);
+
 /* --- Separable Gaussian blur --- */
 
 void wgpu_gaussian_blur_3d_raw(
@@ -135,7 +146,7 @@ void wgpu_fused_compositive_update(
 
 void wgpu_blur_disp_dhw3(WGPUBuffer data, WGPUBuffer scratch,
                           int D, int H, int W,
-                          WGPUBuffer kernel, int klen);
+                          WGPUBuffer kernel, int klen, int normalize);
 
 /* --- Adam moments + direction (for WarpAdam) --- */
 

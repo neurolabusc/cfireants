@@ -1,5 +1,11 @@
 /*
  * registration.h - Registration algorithms for cfireants
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
+ *   - option to write the affine and the displacement field
+ *   - option to smooth a warp without loss at the borders
+ *   - masks for missing tissue
  */
 
 #ifndef CFIREANTS_REGISTRATION_H
@@ -7,6 +13,7 @@
 
 #include "cfireants/tensor.h"
 #include "cfireants/image.h"
+#include <stdio.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -15,6 +22,13 @@ extern "C" {
 
 /* Global verbosity: 0=silent, 1=summary, 2=per-iteration */
 extern int cfireants_verbose;
+
+/* A stage or backend that lacks an option must stop, not ignore it. */
+static inline int option_unsupported(int requested, const char *option, const char *who) {
+    if (requested)
+        fprintf(stderr, "%s: %s is not supported by this method on this backend\n", who, option);
+    return requested ? -1 : 0;
+}
 
 /* Result from moments registration */
 typedef struct {
@@ -85,7 +99,8 @@ typedef struct {
 #define DOWNSAMPLE_TRILINEAR 0   /* Gaussian blur + trilinear resize (every backend) */
 #define DOWNSAMPLE_FFT       1   /* FFT-based (matches Python; GPU backends only) */
 
-/* Options for rigid registration */
+/* Options for rigid registration. Zero every options struct before you fill it
+ * (`= {0}` or a designated initializer): a field that is not set has to be off. */
 typedef struct {
     int n_scales;              /* Number of scales */
     const int *scales;         /* Downsampling factors (descending) */
@@ -97,6 +112,9 @@ typedef struct {
     float tolerance;           /* Convergence tolerance */
     int max_tolerance_iters;   /* Max iters at tolerance before stopping */
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } rigid_opts_t;
 
 /* Run rigid registration.
@@ -128,6 +146,18 @@ int rigid_register_metal(const image_t *fixed, const image_t *moving,
                           rigid_opts_t opts, rigid_result_t *result);
 #endif
 
+/* Rigid registration of two single planes, for any backend's optimizer.
+ * Tilting a plane out of itself shows up in its image as a shrink, which a
+ * rigid fit must not use. So the optimizer runs in the frame of the planes,
+ * where the gradient of a tilt is exactly 0, and the result is mapped back. */
+typedef int (*rigid_register_fn)(const image_t *, const image_t *,
+                                 const moments_result_t *, rigid_opts_t,
+                                 rigid_result_t *);
+int plane_rigid_register(rigid_register_fn optimize,
+                         const image_t *fixed, const image_t *moving,
+                         const moments_result_t *moments_init,
+                         rigid_opts_t opts, rigid_result_t *result);
+
 /* ------------------------------------------------------------------ */
 /* Affine registration                                                 */
 /* ------------------------------------------------------------------ */
@@ -148,6 +178,9 @@ typedef struct {
     float tolerance;
     int max_tolerance_iters;
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } affine_opts_t;
 
 int affine_register(const image_t *fixed, const image_t *moving,
@@ -192,9 +225,8 @@ static inline int greedy_result_init(greedy_result_t *result) {
     return 0;
 }
 
-/* Successful CPU, Metal, and WebGPU registrations export the displacement.
- * Keep the predicate for callers that also build another accelerator backend
- * or inspect a failed/partially populated result. */
+/* Successful registrations export the displacement on every backend. Keep the
+ * predicate for callers that inspect a failed/partially populated result. */
 static inline int greedy_result_has_displacement(const greedy_result_t *result) {
     return result != NULL && result->disp.data != NULL;
 }
@@ -210,6 +242,11 @@ typedef struct {
     float tolerance;
     int max_tolerance_iters;
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    int normalize_borders;     /* 1 = smooth the warp and its gradient without loss at
+                                * the borders, for thin stacks (CPU, WebGPU); 0 = zero pad */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } greedy_opts_t;
 
 int greedy_register(const image_t *fixed, const image_t *moving,
@@ -258,6 +295,11 @@ typedef struct {
     float tolerance;
     int max_tolerance_iters;
     int downsample_mode;       /* DOWNSAMPLE_FFT or DOWNSAMPLE_TRILINEAR */
+    int normalize_borders;     /* 1 = smooth the warp and its gradient without loss at
+                                * the borders, for thin stacks (CPU, WebGPU); 0 = zero pad */
+    /* Voxels with data in the two images (above 0.5), each on the grid of its image;
+     * NULL = all. CPU backend and CC loss only, everything else refuses them. */
+    const image_t *fixed_mask, *moving_mask;
 } syn_opts_t;
 
 int syn_register(const image_t *fixed, const image_t *moving,
@@ -285,6 +327,29 @@ int syn_register_metal(const image_t *fixed, const image_t *moving,
 /* Evaluate SyN result: warp moving into fixed space */
 int syn_evaluate(const image_t *fixed, const image_t *moving,
                  const syn_result_t *result, tensor_t *output);
+
+/* ------------------------------------------------------------------ */
+/* Transform output                                                    */
+/* ------------------------------------------------------------------ */
+
+/* The warp a SyN result applies after the affine: fwd composed with inverse(rev),
+ * on a [D,H,W] grid, in the normalized coordinates of the moving image. For
+ * Greedy this is result.disp. Allocates total [1,D,H,W,3]. */
+int syn_total_disp(const syn_result_t *result, int D, int H, int W, tensor_t *total);
+
+/* Convert such a warp to the ITK/ANTs convention on the fixed grid (LPS, mm):
+ * moving point = A * (x + u(x)) for a fixed point x. Allocates mm [1,D,H,W,3]. */
+int transform_disp_to_mm(const image_t *fixed, const image_t *moving,
+                         const float affine_44[4][4], const tensor_t *disp,
+                         tensor_t *mm);
+
+/* Write A as 4x4 text (fixed point -> moving point, LPS mm), the format that
+ * --init-affine reads. */
+int transform_save_affine(const char *path, const float affine_44[4][4]);
+
+/* Write u as a 5-D NIfTI vector image (nx, ny, nz, 1, 3) with the grid of
+ * ref_path, the fixed image. The vectors stay in LPS mm. */
+int transform_save_warp(const char *path, const char *ref_path, const tensor_t *mm);
 
 #ifdef __cplusplus
 }

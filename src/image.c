@@ -6,6 +6,10 @@
  *   torch2px = maps [-1,1] normalized coords to pixel indices
  *   torch2phy = px2phy @ torch2px
  *   phy2torch = inverse(torch2phy)
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - single planes (nz = 1)
+ *   - a file with more than one volume is refused
  */
 
 #include "cfireants/image.h"
@@ -96,7 +100,8 @@ void image_compute_meta(image_meta_t *meta, const nifti_image *nim) {
     /* Spacing */
     meta->spacing[0] = nim->dx;
     meta->spacing[1] = nim->dy;
-    meta->spacing[2] = (dims == 3) ? nim->dz : 1.0;
+    /* A single plane has no spacing along its normal; files often say 0. */
+    meta->spacing[2] = (dims == 3) ? nim->dz : (nim->dz > 0 ? nim->dz : 1.0);
 
     /*
      * Extract origin and direction from the sform (sto_xyz) if available,
@@ -148,13 +153,25 @@ void image_compute_meta(image_meta_t *meta, const nifti_image *nim) {
     for (int j = 0; j < dims; j++) {
         double sp = meta->spacing[j];
         if (sp == 0.0) sp = 1.0;
-        for (int i = 0; i < dims; i++)
+        for (int i = 0; i < 3; i++)
             meta->direction[i][j] = lps_aff[i][j] / sp;
     }
-    /* Fill unused entries for 2D */
+    /* A single plane keeps its orientation in space (axial, coronal, oblique).
+     * Its third axis is the unit normal, on the side the header names if it
+     * names one, so the matrices below stay invertible. */
     if (dims == 2) {
-        meta->direction[2][0] = 0; meta->direction[2][1] = 0; meta->direction[2][2] = 1;
-        meta->direction[0][2] = 0; meta->direction[1][2] = 0;
+        double n[3], len = 0, side = 0;
+        for (int i = 0; i < 3; i++) {
+            int a = (i + 1) % 3, b = (i + 2) % 3;
+            n[i] = meta->direction[a][0] * meta->direction[b][1]
+                 - meta->direction[b][0] * meta->direction[a][1];
+            len += n[i] * n[i];
+            side += n[i] * lps_aff[i][2];
+        }
+        len = sqrt(len);
+        if (len < 1e-12) len = 1.0;   /* degenerate header, reported below */
+        if (side < 0) len = -len;
+        for (int i = 0; i < 3; i++) meta->direction[i][2] = n[i] / len;
     }
 
     /*
@@ -162,8 +179,8 @@ void image_compute_meta(image_meta_t *meta, const nifti_image *nim) {
      * Matches Python: px2phy = eye(4); px2phy[:d,:d] = direction * spacing; px2phy[:d,3] = origin
      */
     mat44d_identity(&meta->px2phy);
-    for (int i = 0; i < dims; i++) {
-        for (int j = 0; j < dims; j++)
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++)
             meta->px2phy.m[i][j] = meta->direction[i][j] * meta->spacing[j];
         meta->px2phy.m[i][3] = meta->origin[i];
     }
@@ -183,6 +200,11 @@ void image_compute_meta(image_meta_t *meta, const nifti_image *nim) {
         double scale = (meta->size[i] - 1) * 0.5;
         meta->torch2px.m[i][i] = scale;
         meta->torch2px.m[i][3] = scale;
+    }
+    /* One plane: normalized 0 is pixel 0, and the scale only has to be nonzero. */
+    if (dims == 2) {
+        meta->torch2px.m[2][2] = 0.5;
+        meta->torch2px.m[2][3] = 0.0;
     }
 
     /* torch2phy = px2phy @ torch2px */
@@ -285,6 +307,11 @@ int image_load(image_t *img, const char *path, int device) {
 
     /* Convert data to float32 */
     size_t nvox = (size_t)nim->nvox;
+    if (nvox != (size_t)img->meta.size[0] * img->meta.size[1] * img->meta.size[2]) {
+        fprintf(stderr, "image_load: '%s' has more than one volume; give one 3-D image\n", path);
+        nifti_image_free(nim);
+        return -1;
+    }
     float *fdata = nii_to_float(nim, nvox);
     if (!fdata) {
         nifti_image_free(nim);
@@ -304,21 +331,13 @@ int image_load(image_t *img, const char *path, int device) {
      * and we want shape [1, 1, Z, Y, X] with X-fastest stride, the data
      * is already correct — we just label the dims accordingly.
      */
-    int dims = img->meta.dims;
     int shape[5];
-    if (dims == 3) {
-        shape[0] = 1;                    /* batch */
-        shape[1] = 1;                    /* channels */
-        shape[2] = img->meta.size[2];    /* Z (nz) */
-        shape[3] = img->meta.size[1];    /* Y (ny) */
-        shape[4] = img->meta.size[0];    /* X (nx) */
-    } else {
-        shape[0] = 1;
-        shape[1] = 1;
-        shape[2] = img->meta.size[1];    /* Y */
-        shape[3] = img->meta.size[0];    /* X */
-    }
-    int ndim = (dims == 3) ? 5 : 4;
+    shape[0] = 1;                    /* batch */
+    shape[1] = 1;                    /* channels */
+    shape[2] = img->meta.size[2];    /* Z (nz), 1 for a single plane */
+    shape[3] = img->meta.size[1];    /* Y (ny) */
+    shape[4] = img->meta.size[0];    /* X (nx) */
+    int ndim = 5;
 
     /* Allocate tensor on CPU first */
     if (tensor_alloc(&img->data, ndim, shape, DTYPE_FLOAT32, DEVICE_CPU) != 0) {

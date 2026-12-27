@@ -1,5 +1,8 @@
 /*
  * test_phase4.c - Validate rigid registration against Python
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - zero the options before filling them
  */
 
 #include "cfireants/tensor.h"
@@ -43,7 +46,7 @@ static int test_rigid(const char *data_dir, const char *dataset,
     printf("  Moments NCC: %.6f\n", mom_result.ncc_loss);
 
     /* Run rigid */
-    rigid_opts_t opts;
+    rigid_opts_t opts = {0};
     opts.n_scales = n_scales;
     opts.scales = scales;
     opts.iterations = iterations;

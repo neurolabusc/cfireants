@@ -7,6 +7,10 @@
  *
  * Images stay on GPU. Only scalar loss and small parameter gradients
  * (7 for rigid, 12 for affine) come back to CPU for the Adam update.
+ *
+ * Modified from upstream cfireants, 2026-12:
+ *   - refuse single planes
+ *   - masks for missing tissue
  */
 
 #import <Foundation/Foundation.h>
@@ -156,6 +160,8 @@ int rigid_register_metal(const image_t *fixed, const image_t *moving,
 
     metal_clear_fatal_error();
     memset(result, 0, sizeof(rigid_result_t));
+    if (image_check_planes(fixed, moving, 0, "rigid_register_metal") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "rigid_register_metal") != 0) return -1;
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];
     int mD=moving->data.shape[2], mH=moving->data.shape[3], mW=moving->data.shape[4];
@@ -501,6 +507,8 @@ int affine_register_metal(const image_t *fixed, const image_t *moving,
 
     metal_clear_fatal_error();
     memset(result, 0, sizeof(affine_result_t));
+    if (image_check_planes(fixed, moving, 0, "affine_register_metal") != 0) return -1;
+    if (option_unsupported(opts.fixed_mask || opts.moving_mask, "a mask", "affine_register_metal") != 0) return -1;
 
     int fD=fixed->data.shape[2], fH=fixed->data.shape[3], fW=fixed->data.shape[4];
     int mD=moving->data.shape[2], mH=moving->data.shape[3], mW=moving->data.shape[4];
